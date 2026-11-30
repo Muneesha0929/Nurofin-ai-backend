@@ -13,7 +13,9 @@ from app.schemas.task import TaskCreate, TaskUpdate, Task as TaskSchema
 from app.core.responses import APIResponse, success_response, error_response
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
+from app.services.cos_access import is_ceo
 from app.services.knowledge_indexer import KnowledgeIndexer
+from app.services.mentions import extract_mentioned_users
 
 router = APIRouter()
 
@@ -257,6 +259,16 @@ async def create_task(
                 
         if not task_data.get("assigned_to_id"):
             task_data["assigned_to_id"] = current_user.id
+        if "ceo_priority" in task_data and task_data["ceo_priority"]:
+            if not is_ceo(current_user):
+                raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+            cp = str(task_data["ceo_priority"]).strip().upper()
+            if cp not in ("P1", "P2", "P3"):
+                raise HTTPException(status_code=400, detail="Priority must be P1, P2, or P3.")
+            from datetime import datetime as _dt_cp
+            task_data["ceo_priority"] = cp
+            task_data["ceo_priority_set_at"] = _dt_cp.utcnow()
+            task_data["ceo_priority_set_by_id"] = current_user.id
         if not task_data.get("scheduled_start_time"):
             from datetime import datetime as _dt
             slot_date = task_data.get("scheduled_date") or date_str or _dt.utcnow().strftime("%Y-%m-%d")
@@ -270,6 +282,17 @@ async def create_task(
 
         if db_task.assigned_to_id:
             await _create_task_assignment_notification(db, db_task, current_user)
+        if db_task.description:
+            mentioned = await extract_mentioned_users(db, db_task.description)
+            for mu in mentioned:
+                if mu.id != current_user.id:
+                    db.add(Notification(
+                        title=f"Tagged in task by {current_user.full_name or 'a teammate'}",
+                        message=f"{current_user.full_name or 'A teammate'} tagged you in task '{db_task.title}': {db_task.description[:120]}",
+                        type=NotificationTypeEnum.project_update,
+                        user_id=mu.id,
+                        link=f"/workcenter?task={db_task.id}&tab=updates&focus=reply",
+                    ))
 
         await db.commit()
 
@@ -340,6 +363,34 @@ async def update_task(
     old_project_id = task.project_id
     old_assigned_to_id = task.assigned_to_id
     update_data = task_in.dict(exclude_unset=True)
+
+    if "ceo_priority" in update_data:
+        if not is_ceo(current_user):
+            raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+        old_cp = task.ceo_priority
+        raw_cp = update_data["ceo_priority"]
+        cp = str(raw_cp).strip().upper() if raw_cp and str(raw_cp).strip() else None
+        if cp and cp not in ("P1", "P2", "P3"):
+            raise HTTPException(status_code=400, detail="Priority must be P1, P2, or P3.")
+        from datetime import datetime as _dt_cp
+        rank = {"P1": 1, "P2": 2, "P3": 3}
+        update_data["ceo_priority"] = cp
+        if cp != old_cp:
+            task.ceo_priority_set_at = _dt_cp.utcnow() if cp else None
+            task.ceo_priority_set_by_id = current_user.id if cp else None
+            raised = bool(cp) and (old_cp is None or rank[cp] < rank.get(old_cp, 99))
+            target_uid = update_data.get("assigned_to_id") or task.assigned_to_id
+            if raised and target_uid and target_uid != current_user.id:
+                who = current_user.full_name or current_user.email
+                db.add(Notification(
+                    title=f"{cp} priority: {task.title}",
+                    message=f'{who} marked "{task.title}" as {cp} priority.',
+                    type=NotificationTypeEnum.priority,
+                    user_id=target_uid,
+                    link=f"/workcenter?task={task.id}",
+                ))
+    if "deadline" in update_data and update_data["deadline"] == "":
+        update_data["deadline"] = None
     
     # Ensure actual_completion_date is a datetime object
     if "actual_completion_date" in update_data and isinstance(update_data["actual_completion_date"], str):
@@ -471,6 +522,18 @@ async def update_task(
             except Exception as e:
                 print("Error cascading task", e)
 
+    if "description" in update_data and update_data["description"]:
+        mentioned = await extract_mentioned_users(db, str(update_data["description"]))
+        for mu in mentioned:
+            if mu.id != current_user.id:
+                db.add(Notification(
+                    title="Tagged in task description",
+                    message=f"{current_user.full_name or 'A teammate'} tagged you in task '{task.title}': {str(update_data['description'])[:120]}",
+                    type=NotificationTypeEnum.project_update,
+                    user_id=mu.id,
+                    link=f"/workcenter?task={task.id}&tab=updates&focus=reply",
+                ))
+
     await db.commit()
 
     try:
@@ -489,7 +552,8 @@ async def update_task(
     # Reload with relationships to avoid lazy loading issues in serialization
     res = await db.execute(select(Task).options(selectinload(Task.assigned_to), selectinload(Task.assigned_by)).filter(Task.id == id))
     task_loaded = res.scalars().first()
-    
+    await publish_live_event("task_updated", {"task_id": task.id, "actor_id": current_user.id})
+
     return success_response(data=TaskSchema.from_orm(task_loaded).dict(), message="Task updated")
 
 @router.delete("/{id}", response_model=APIResponse)

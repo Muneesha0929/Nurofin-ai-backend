@@ -20,6 +20,7 @@ from app.models.user import User
 from app.services import cos_codes
 from app.services.cos_access import task_access
 from app.services.cos_timeline import ENTITIES, add_entry, deadline_stats, entry_payload, load_users, timeline_for
+from app.services.mentions import extract_mentioned_users
 
 router = APIRouter()
 
@@ -95,6 +96,22 @@ async def post_timeline(entity: str, entity_id: int, body: TimelinePost, db: Asy
             user_id=person.id,
             link=link,
         ))
+    if text:
+        if entity == "task":
+            link_t = cos_codes.task_link(item.id)
+        else:
+            link_t = cos_codes.objective_link(item.department_id, item.id)
+        mentioned = await extract_mentioned_users(db, text)
+        who = current_user.full_name or current_user.email
+        for mu in mentioned:
+            if mu.id != current_user.id and (not person or mu.id != person.id):
+                db.add(Notification(
+                    title=f"Tagged in {entity} by {who}",
+                    message=f"{who} tagged you on \"{item.title}\": {text[:120]}",
+                    type=NotificationTypeEnum.project_update,
+                    user_id=mu.id,
+                    link=link_t,
+                ))
     await db.commit()
     users = await load_users(db, [entry.created_by_id, entry.person_id])
     return success_response(data=entry_payload(entry, users), message="Added to the timeline")

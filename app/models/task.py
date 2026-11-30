@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Enum, ForeignKey, Float, Text, Boolean, event, inspect as sa_inspect
+from sqlalchemy import Column, Integer, String, Enum, ForeignKey, Float, Text, Boolean, DateTime, event, inspect as sa_inspect
 from sqlalchemy.orm import relationship
 import enum
 from app.db.base_class import Base
@@ -25,6 +25,10 @@ class Task(Base):
     description = Column(Text, nullable=True)
     status = Column(Enum(TaskStatusEnum), default=TaskStatusEnum.todo)
     priority = Column(Enum(TaskPriorityEnum), default=TaskPriorityEnum.medium)
+    # CEO-set priority: P1 | P2 | P3 | null (only the CEO may set or change this)
+    ceo_priority = Column(String, nullable=True)
+    ceo_priority_set_at = Column(DateTime, nullable=True)
+    ceo_priority_set_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
     deadline = Column(String)  # the CURRENT deadline; changes go through "Extend deadline" with a reason
     original_deadline = Column(String, nullable=True)  # the first deadline ever saved; never changes afterwards
     start_date = Column(String, nullable=True)

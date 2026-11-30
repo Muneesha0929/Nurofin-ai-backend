@@ -18,8 +18,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import String, cast, inspect as sa_inspect, text as sa_text
-from sqlalchemy.orm import selectinload
+from sqlalchemy import String, cast, func, inspect as sa_inspect, or_, text as sa_text
+from sqlalchemy.orm import aliased, selectinload
 
 from app.api import deps
 from app.core.responses import APIResponse, success_response
@@ -70,6 +70,7 @@ from app.services.cos_access import (  # noqa: F401  (re-exported: other modules
 )
 from app.services.cos_codes import dept_short_code, normalize_short_code  # noqa: F401
 from app.services.cos_timeline import add_entry, clean_date, clean_reason, deadline_stats
+from app.services.mentions import extract_mentioned_users
 
 router = APIRouter()
 
@@ -231,6 +232,7 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
         eff_parent = parent_obj or (obj_by_id.get(o.parent_id) if o.parent_id else None)
         proj = getattr(o, "project", None) or (getattr(eff_parent, "project", None) if eff_parent else None)
         eff_project_id = o.project_id if o.project_id is not None else (eff_parent.project_id if eff_parent else None)
+        eff_deadline = o.deadline or (eff_parent.deadline if eff_parent else None)
         is_task_assignee = user_id is not None and any((t.get("assignee") or {}).get("id") == user_id for t in linked)
         can_update_pct = (
             user_id is not None
@@ -254,8 +256,9 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
             "own_project_id": o.project_id,
             "project_name": proj.name if proj else None,
             "project": {"id": proj.id, "name": proj.name} if proj else None,
-            "deadline": o.deadline,
-            "original_deadline": getattr(o, "_original_deadline", None) or o.deadline,
+            "deadline": eff_deadline,
+            "own_deadline": o.deadline,
+            "original_deadline": getattr(o, "_original_deadline", None) or eff_deadline,
             "deadline_changes": getattr(o, "_deadline_changes", 0),
             "priority": o.priority,
             "priority_set_at": iso_utc(o.priority_set_at),
@@ -265,7 +268,7 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
             "progress_manual": bool(getattr(o, "progress_manual", False)),
             "progress_from": "manual" if is_manual or not parts else ("tasks" if linked and not kids else "children"),
             "can_update_progress": can_update_pct,
-            "overdue": bool(o.deadline and o.deadline < today and not done),
+            "overdue": bool(eff_deadline and eff_deadline < today and not done),
             "tasks": linked,
             "updates": updates.get(o.id, []),
             "update_count": len(updates.get(o.id, [])),
@@ -367,6 +370,23 @@ async def objectives_for(db: AsyncSession, dept_ids: List[int], fy: int, q: Opti
 
 def _status(v) -> str:
     return str(v.value if hasattr(v, "value") else (v or "todo"))
+
+
+def _filter_unassigned_tree(tree: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only objectives/sub-objectives with no assigned owner (so everyone can see unassigned work)."""
+    out: List[Dict[str, Any]] = []
+    for n in tree:
+        if n.get("owner") is None:
+            out.append(n)
+        else:
+            unassigned_kids = [c for c in (n.get("children") or []) if c.get("owner") is None]
+            if unassigned_kids:
+                out.append({**n, "children": unassigned_kids})
+    return out
+
+
+def _has_unassigned_in_dept(objs: List[DepartmentObjective]) -> bool:
+    return any(o.owner_id is None for o in objs)
 
 
 async def updates_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
@@ -534,6 +554,7 @@ async def tasks_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, Lis
             "description": t.description,
             "status": st,
             "priority": _status(t.priority) if t.priority else "medium",
+            "ceo_priority": getattr(t, "ceo_priority", None),
             "done": done,
             "start_date": (t.start_date or "")[:10] or None,
             "deadline": dl,
@@ -657,9 +678,15 @@ async def overview(
         unread = d.hod_id == current_user.id and is_unread_for_hod(t)
         if unread:
             new_targets.append({"department_id": d.id, "department_name": d.name, "objectives": stats["objectives"]})
-        # totals and progress above stay company-wide; the department cards are only for people in them
+        # totals and progress above stay company-wide; the department cards are for people in them,
+        # plus any unassigned objectives/sub-objectives shown to everyone
         if can_see(current_user, d):
             departments.append({**dept_payload(d), **target_payload(t), **stats, "objectives_tree": tree, "new_for_me": unread})
+        else:
+            unassigned_tree = _filter_unassigned_tree(tree)
+            if unassigned_tree:
+                u_stats = summarize(unassigned_tree)
+                departments.append({**dept_payload(d), **target_payload(t), **u_stats, "objectives_tree": unassigned_tree, "new_for_me": False})
 
     widgets = (await db.execute(
         select(CompanyWidget).filter(CompanyWidget.fiscal_year == fy, CompanyWidget.quarter_number == q, CompanyWidget.is_deleted == False)
@@ -717,7 +744,15 @@ async def list_departments(
         .filter(TargetDepartment.is_deleted == False)
         .order_by(TargetDepartment.name)
     )).scalars().all()
-    return success_response(data=[dept_payload(d) for d in depts if can_see(current_user, d)], message="Departments fetched")
+    unassigned_depts = set((await db.execute(
+        select(DepartmentObjective.department_id)
+        .filter(DepartmentObjective.is_deleted == False, DepartmentObjective.owner_id == None)
+        .distinct()
+    )).scalars().all())
+    return success_response(
+        data=[dept_payload(d) for d in depts if can_see(current_user, d) or d.id in unassigned_depts],
+        message="Departments fetched",
+    )
 
 
 @router.post("/departments", response_model=APIResponse)
@@ -824,10 +859,14 @@ async def department_detail(
 ) -> Any:
     """One department with all four quarters of a financial year (default: the current FY)."""
     dept = await get_department(db, dept_id)
-    require_see(current_user, dept)
+    can_view_dept = can_see(current_user, dept)
     fy = fiscal_year or current_quarter()[0]
     check_quarter(fy, 1)
     today = date.today().isoformat()
+
+    objs = await objectives_for(db, [dept_id], fy)
+    if not can_view_dept and not _has_unassigned_in_dept(objs):
+        raise HTTPException(status_code=403, detail="You are not part of this department.")
 
     targets = {
         t.quarter_number: t
@@ -839,7 +878,6 @@ async def department_detail(
             )
         )).scalars().all()
     }
-    objs = await objectives_for(db, [dept_id], fy)
     obj_ids = [o.id for o in objs]
     linked_tasks = await tasks_for(db, obj_ids)
     obj_updates = await updates_for(db, obj_ids)
@@ -858,9 +896,11 @@ async def department_detail(
             can_plan_dept=planner,
             user_id=current_user.id,
         )
+        if not can_view_dept:
+            tree = _filter_unassigned_tree(tree)
         quarters.append({
             **quarter_info(fy, q),
-            **target_payload(t),
+            **target_payload(t if can_view_dept else None),
             **summarize(tree),
             "objectives_tree": tree,
             "new_for_me": is_hod and is_unread_for_hod(t),
@@ -1067,13 +1107,28 @@ async def priority_recipients(db: AsyncSession, objectives: List[DepartmentObjec
         .join(Task, Task.id == ObjectiveTask.task_id)
         .where(ObjectiveTask.objective_id.in_(ids + list(parent_of_kid)), ObjectiveTask.is_deleted == False, Task.is_deleted == False)
     )).all()
-    out: Dict[int, set] = {o.id: {o.owner_id, hods.get(o.department_id)} for o in objectives}
+    out: Dict[int, set] = {o.id: ({o.owner_id} if o.owner_id else set()) for o in objectives}
+    has_unassigned_linked_task: set = set()
     for kid_id, parent in parent_of_kid.items():
-        out[parent].add(owner_of_kid.get(kid_id))
+        if owner_of_kid.get(kid_id):
+            out[parent].add(owner_of_kid.get(kid_id))
     for oid, assignee in link_rows:
-        out.setdefault(oid, set()).add(assignee)
-        if oid in parent_of_kid:
-            out[parent_of_kid[oid]].add(assignee)
+        if assignee is None:
+            has_unassigned_linked_task.add(oid)
+            if oid in parent_of_kid:
+                has_unassigned_linked_task.add(parent_of_kid[oid])
+        else:
+            out.setdefault(oid, set()).add(assignee)
+            if oid in parent_of_kid:
+                out[parent_of_kid[oid]].add(assignee)
+    # Unassigned objectives/sub-objectives (or those with unassigned tasks) are visible to everyone
+    if any(o.owner_id is None or o.id in has_unassigned_linked_task for o in objectives):
+        all_active_ids = set((await db.execute(
+            select(User.id).where(User.is_deleted == False, User.is_active == True)
+        )).scalars().all())
+        for o in objectives:
+            if o.owner_id is None or o.id in has_unassigned_linked_task:
+                out[o.id].update(all_active_ids)
     return {oid: {u for u in users if u} for oid, users in out.items()}
 
 
@@ -1215,7 +1270,8 @@ async def objective_detail(
     """One objective for the side panel: where it sits, its sub-objectives and its updates."""
     o = await get_objective(db, obj_id)
     dept = await get_department(db, o.department_id)
-    require_see(current_user, dept)
+    if not can_see(current_user, dept) and o.owner_id is not None:
+        raise HTTPException(status_code=403, detail="You are not part of this department.")
     today = date.today().isoformat()
     all_objs = await objectives_for(db, [dept.id], o.fiscal_year, o.quarter_number)
     code_map = {x.id: cos_codes.objective_code(x, {y.id: y for y in all_objs}) for x in all_objs}
@@ -1291,14 +1347,25 @@ async def post_objective_update(
         raise HTTPException(status_code=403, detail="Only people in this department can post updates here.")
     u = DepartmentObjectiveUpdate(objective_id=o.id, user_id=current_user.id, text=update_in.text.strip())
     db.add(u)
-    for uid in {o.owner_id, dept.hod_id} - {None, current_user.id}:
+    base_recipients = {o.owner_id, dept.hod_id} - {None, current_user.id}
+    for uid in base_recipients:
         db.add(Notification(
             title="New update on an objective",
             message=f"{current_user.full_name or current_user.email} on \"{o.title}\": {u.text[:120]}",
             type=NotificationTypeEnum.project_update,
             user_id=uid,
-            link=f"/departments?id={dept.id}",
+            link=f"/departments?id={dept.id}&objective={o.id}",
         ))
+    mentioned = await extract_mentioned_users(db, u.text)
+    for mu in mentioned:
+        if mu.id != current_user.id and mu.id not in base_recipients:
+            db.add(Notification(
+                title=f"Tagged in objective by {current_user.full_name or current_user.email}",
+                message=f"{current_user.full_name or 'A teammate'} tagged you on \"{o.title}\": {u.text[:120]}",
+                type=NotificationTypeEnum.project_update,
+                user_id=mu.id,
+                link=f"/departments?id={dept.id}&objective={o.id}",
+            ))
     await db.commit()
     await publish_live_event("objective_updated", {"objective_id": o.id, "department_id": dept.id, "actor_id": current_user.id})
     return success_response(data={"id": u.id}, message="Update posted")
@@ -1505,24 +1572,34 @@ async def deadlines(
 ) -> Any:
     """Objective deadlines between two dates for the dashboard calendar.
 
-    Default: the caller's own items, plus every item in departments they head.
+    Default: the caller's own items, unassigned items (shown to everyone), plus every item in departments they head.
     `everyone=true` (Director only): all departments.
     """
+    ParentObj = aliased(DepartmentObjective)
+    eff_deadline = func.coalesce(DepartmentObjective.deadline, ParentObj.deadline)
     stmt = (
-        select(DepartmentObjective)
+        select(DepartmentObjective, eff_deadline.label("eff_deadline"))
+        .outerjoin(ParentObj, (ParentObj.id == DepartmentObjective.parent_id) & (ParentObj.is_deleted == False))
         .options(selectinload(DepartmentObjective.owner))
         .join(TargetDepartment, TargetDepartment.id == DepartmentObjective.department_id)
         .filter(
             DepartmentObjective.is_deleted == False,
             TargetDepartment.is_deleted == False,
-            DepartmentObjective.deadline >= start,
-            DepartmentObjective.deadline <= end,
+            eff_deadline != None,
+            eff_deadline >= start,
+            eff_deadline <= end,
         )
     )
     if not (everyone and is_director(current_user)):
         hod_of = select(TargetDepartment.id).filter(TargetDepartment.hod_id == current_user.id, TargetDepartment.is_deleted == False)
-        stmt = stmt.filter((DepartmentObjective.owner_id == current_user.id) | (DepartmentObjective.department_id.in_(hod_of)))
-    objs = list((await db.execute(stmt.order_by(DepartmentObjective.deadline))).scalars().all())
+        stmt = stmt.filter(
+            (DepartmentObjective.owner_id == current_user.id)
+            | (DepartmentObjective.owner_id == None)
+            | (DepartmentObjective.department_id.in_(hod_of))
+        )
+    rows = (await db.execute(stmt.order_by(eff_deadline))).all()
+    objs = [r[0] for r in rows]
+    eff_dl_map = {r[0].id: r[1] for r in rows}
     depts = {d.id: d.name for d in (await db.execute(select(TargetDepartment).filter(TargetDepartment.id.in_({o.department_id for o in objs} or {0})))).scalars().all()}
     # parents' progress depends on their children, which may fall outside the date range
     parent_ids = [o.id for o in objs if o.parent_id is None]
@@ -1536,16 +1613,17 @@ async def deadlines(
         ks = kids.get(o.id, [])
         progress = round(sum(leaf_progress(k) for k in ks) / len(ks), 1) if ks else leaf_progress(o)
         done = progress >= 100
+        dl = eff_dl_map.get(o.id) or o.deadline
         items.append({
             "id": o.id,
             "title": o.title,
-            "deadline": o.deadline,
+            "deadline": dl,
             "level": "sub_objective" if o.parent_id else "objective",
             "department": {"id": o.department_id, "name": depts.get(o.department_id)},
             "owner": user_brief(o.owner),
             "progress": progress,
             "status": "done" if done else (o.status or "not_started"),
-            "overdue": o.deadline < today and not done,
+            "overdue": bool(dl and dl < today and not done),
             "mine": o.owner_id == current_user.id,
         })
     return success_response(data=items, message="Deadlines fetched")
@@ -1830,7 +1908,7 @@ async def linkable_objectives(
             "next_task_code": next_task_code_map.get(o.id, ""),
             "next_full_code": cos_codes.full(dept_codes.get(o.department_id), next_task_code_map.get(o.id, "")),
             "priority": o.priority,
-            "deadline": o.deadline,
+            "deadline": o.deadline or (objs_by_id[o.parent_id].deadline if o.parent_id and o.parent_id in objs_by_id else None),
             "tasks_count": task_counts.get(o.id, 0),
             "title": o.title,
             "level": "sub_objective" if o.parent_id else "objective",
@@ -1959,7 +2037,7 @@ async def task_links(
             "is_subtask_inherited": inherited,
             "title": o.title,
             "description": o.description,
-            "deadline": o.deadline,
+            "deadline": o.deadline or (par.deadline if par else None),
             "progress": float(o.progress or 0.0),
             "level": "sub_objective" if o.parent_id else "objective",
             "priority": o.priority,
@@ -1988,10 +2066,11 @@ async def link_task(
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """Attach a Task Center task to an objective. A task belongs to one objective, so linking again moves it.
-    Allowed for people in the department, for their own tasks; the HOD and Director for any task."""
+    Allowed for people in the department, objective owners, or the task's assignee/creator; HOD and Director for any task."""
     o = await get_objective(db, obj_id)
     dept = await get_department(db, o.department_id)
-    require_see(current_user, dept)
+    if not can_see(current_user, dept) and o.owner_id not in (None, current_user.id):
+        raise HTTPException(status_code=403, detail="You are not part of this department.")
     task = await _task_or_404(db, link_in.task_id)
     if not (can_plan(current_user, dept) or current_user.id in (task.assigned_to_id, task.assigned_by_id)):
         raise HTTPException(status_code=403, detail="You can only link tasks you created or that are assigned to you.")
@@ -2000,6 +2079,7 @@ async def link_task(
     parent_obj = await get_objective(db, o.parent_id) if o.parent_id else None
     obj_project_id = o.project_id if o.project_id is not None else (parent_obj.project_id if parent_obj else None)
     obj_deadline = o.deadline or (parent_obj.deadline if parent_obj else None)
+    eff_prio = o.priority if o.priority in PRIORITY_RANK else (parent_obj.priority if (parent_obj and parent_obj.priority in PRIORITY_RANK) else None)
     update_vals: Dict[str, Any] = {}
     if tq:
         update_vals["quarter_id"] = tq
@@ -2008,6 +2088,10 @@ async def link_task(
     if obj_deadline and not task.deadline:
         update_vals["deadline"] = obj_deadline
         update_vals["original_deadline"] = obj_deadline
+    if eff_prio and not getattr(task, "ceo_priority", None):
+        update_vals["ceo_priority"] = eff_prio
+        update_vals["ceo_priority_set_at"] = o.priority_set_at or (parent_obj.priority_set_at if parent_obj else None) or datetime.utcnow()
+        update_vals["ceo_priority_set_by_id"] = o.priority_set_by_id or (parent_obj.priority_set_by_id if parent_obj else None)
     if update_vals:
         await db.execute(sa_update(Task).where(Task.id == link_in.task_id).values(**update_vals))
     existing = (await db.execute(select(ObjectiveTask).filter(ObjectiveTask.task_id == link_in.task_id))).scalars().first()
@@ -2022,9 +2106,11 @@ async def link_task(
     else:
         db.add(ObjectiveTask(objective_id=o.id, task_id=link_in.task_id, linked_by_id=current_user.id, seq=await cos_codes.next_child_seq(db, o.id)))
     await db.commit()
+    await publish_live_event("task_updated", {"task_id": link_in.task_id, "actor_id": current_user.id})
     info = await cos_codes.task_code_info(db, link_in.task_id)
     return success_response(data={
         "objective_id": o.id, "task_id": link_in.task_id,
+        "ceo_priority": update_vals.get("ceo_priority") or getattr(task, "ceo_priority", None),
         "code": info["path"] if info else None, "full_code": info["full_code"] if info else None,
     }, message="Task linked")
 
@@ -2073,12 +2159,12 @@ async def objectives_board(
     fy, q = (fiscal_year, quarter) if fiscal_year and quarter else current_quarter()
     check_quarter(fy, q)
     today = date.today().isoformat()
-    depts = [d for d in (await db.execute(
+    depts = (await db.execute(
         select(TargetDepartment)
         .options(selectinload(TargetDepartment.hod), selectinload(TargetDepartment.members))
         .filter(TargetDepartment.is_deleted == False)
         .order_by(TargetDepartment.name)
-    )).scalars().all() if can_see(current_user, d)]
+    )).scalars().all()
     ids = [d.id for d in depts]
     objs = await objectives_for(db, ids, fy, q)
     linked = await tasks_for(db, [o.id for o in objs])
@@ -2093,6 +2179,7 @@ async def objectives_board(
     }
     out = []
     for d in depts:
+        visible = can_see(current_user, d)
         planner = can_plan(current_user, d)
         tree = build_tree(
             [o for o in objs if o.department_id == d.id],
@@ -2102,10 +2189,14 @@ async def objectives_board(
             can_plan_dept=planner,
             user_id=current_user.id,
         )
+        if not visible:
+            tree = _filter_unassigned_tree(tree)
+            if not tree:
+                continue
         t = targets.get(d.id)
         out.append({
             **dept_payload(d),
-            "message": t.message if t else None,
+            "message": t.message if (t and visible) else None,
             **summarize(tree),
             "objectives_tree": tree,
             "can_plan": planner,

@@ -13,7 +13,7 @@ async def extract_mentioned_users(db: AsyncSession, text: str) -> List[User]:
     if not text or "@" not in text:
         return []
 
-    res = await db.execute(select(User).filter(User.is_active == True))
+    res = await db.execute(select(User).filter(User.is_active == True, User.is_deleted == False))
     users = res.scalars().all()
     mentioned: List[User] = []
     text_lower = text.lower()
@@ -41,5 +41,12 @@ async def extract_mentioned_users(db: AsyncSession, text: str) -> List[User]:
             if re.search(uname_pattern, text_lower):
                 mentioned.append(u)
                 continue
+        if u.email and "@" in u.email:
+            local = u.email.split("@", 1)[0].strip().lower()
+            if len(local) > 1:
+                email_pattern = rf"(?<!\w)@{re.escape(local)}(?![a-zA-Z0-9_])"
+                if re.search(email_pattern, text_lower):
+                    mentioned.append(u)
+                    continue
 
     return mentioned

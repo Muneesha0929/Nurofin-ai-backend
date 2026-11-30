@@ -208,6 +208,9 @@ _COLUMNS = [
     ("cos_objective", "priority", "VARCHAR"),
     ("cos_objective", "priority_set_at", "TIMESTAMP"),
     ("cos_objective", "priority_set_by_id", 'INTEGER REFERENCES "user"(id)'),
+    ("task", "ceo_priority", "VARCHAR"),
+    ("task", "ceo_priority_set_at", "TIMESTAMP"),
+    ("task", "ceo_priority_set_by_id", 'INTEGER REFERENCES "user"(id)'),
 ]
 
 

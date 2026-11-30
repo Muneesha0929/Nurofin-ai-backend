@@ -20,7 +20,8 @@ from app.models.task_history import TaskHistory
 from app.models.task_transfer import TaskTransfer, TransferStatusEnum
 from app.models.notification import Notification, NotificationTypeEnum
 from app.core.responses import success_response, error_response
-from app.services.cos_access import cos_today, require_task_edit, valid_date
+from app.services import cos_codes
+from app.services.cos_access import cos_today, is_ceo, require_task_edit, valid_date
 from app.services.cos_timeline import add_entry, clean_date, clean_reason, deadline_stats
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
@@ -163,6 +164,8 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         "id": t.id, "title": t.title, "description": t.description,
         "status": t.status.value if hasattr(t.status, 'value') else (t.status or "todo"),
         "priority": t.priority.value if hasattr(t.priority, 'value') else (t.priority or "medium"),
+        "ceo_priority": getattr(t, "ceo_priority", None),
+        "ceo_priority_set_at": _iso_utc(getattr(t, "ceo_priority_set_at", None)),
         "deadline": t.deadline, "start_date": t.start_date,
         "original_deadline": (t.original_deadline or "")[:10] or dl_stats.get("original") or current_dl,
         "deadline_changes": dl_stats.get("changes", 0),
@@ -319,7 +322,10 @@ async def read_tasks(
     if status:
         q = q.where(Task.status == status)
     if priority:
-        q = q.where(Task.priority == priority)
+        if priority.upper() in ("P1", "P2", "P3"):
+            q = q.where(Task.ceo_priority == priority.upper())
+        else:
+            q = q.where(Task.priority == priority)
     if assignee_id:
         subtask_alias = aliased(Task)
         subtask_exists = exists().where(
@@ -340,7 +346,10 @@ async def read_tasks(
     if status:
         count_q = count_q.where(Task.status == status)
     if priority:
-        count_q = count_q.where(Task.priority == priority)
+        if priority.upper() in ("P1", "P2", "P3"):
+            count_q = count_q.where(Task.ceo_priority == priority.upper())
+        else:
+            count_q = count_q.where(Task.priority == priority)
     if assignee_id:
         subtask_alias = aliased(Task)
         subtask_exists = exists().where(
@@ -567,15 +576,38 @@ async def _determine_quarter_id(db: AsyncSession, date_str: str) -> Optional[int
 
 # ─── CREATE / UPDATE / DELETE ─────────────────────────────────────────────────
 
+_CEO_PRIORITY_RANK = {"P1": 1, "P2": 2, "P3": 3}
+
+
+def _clean_ceo_priority(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    s = str(raw).strip().upper()
+    if not s:
+        return None
+    if s not in _CEO_PRIORITY_RANK:
+        raise HTTPException(status_code=400, detail="Priority must be P1, P2, or P3.")
+    return s
+
+
 @router.post("")
 async def create_task(
     *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
     title: str, description: str = None, priority: str = "medium",
+    ceo_priority: Optional[str] = None,
     project_id: int = None, quarter_id: int = None, assigned_to_id: int = None,
     reviewer_id: int = None, parent_id: int = None, deadline: str = None,
     start_date: str = None, estimated_hours: float = None,
     scheduled_date: str = None, scheduled_start_time: str = None, scheduled_end_time: str = None,
 ) -> Any:
+    if priority and str(priority).strip().upper() in _CEO_PRIORITY_RANK:
+        ceo_priority = str(priority).strip().upper()
+        priority = "medium"
+    clean_cp = None
+    if ceo_priority is not None and str(ceo_priority).strip() != "":
+        if not is_ceo(current_user):
+            raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+        clean_cp = _clean_ceo_priority(ceo_priority)
     # Handle sentinels from frontend
     actual_project_id = None if (project_id == 0 or project_id is None) else project_id
     actual_quarter_id = None if (quarter_id == 0 or quarter_id is None) else quarter_id
@@ -615,6 +647,9 @@ async def create_task(
         )
 
     task = Task(title=title, description=actual_description, priority=priority,
+                ceo_priority=clean_cp,
+                ceo_priority_set_at=datetime.utcnow() if clean_cp else None,
+                ceo_priority_set_by_id=current_user.id if clean_cp else None,
                 project_id=actual_project_id, quarter_id=actual_quarter_id, assigned_to_id=actual_assigned_to_id,
                 assigned_by_id=current_user.id, reviewer_id=actual_reviewer_id, parent_id=actual_parent_id,
                 deadline=actual_deadline, start_date=actual_start_date, estimated_hours=actual_estimated_hours,
@@ -622,6 +657,15 @@ async def create_task(
     db.add(task)
     await db.flush()
     await _add_history(db, task.id, "created", "Task created", user_id=current_user.id)
+    if clean_cp and actual_assigned_to_id and actual_assigned_to_id != current_user.id:
+        who = current_user.full_name or current_user.email
+        db.add(Notification(
+            title=f"{clean_cp} priority: {title}",
+            message=f'{who} marked "{title}" as {clean_cp} priority.',
+            type=NotificationTypeEnum.priority,
+            user_id=actual_assigned_to_id,
+            link=cos_codes.task_link(task.id),
+        ))
     if assigned_to_id:
         await _add_history(db, task.id, "assigned", f"Assigned to user {assigned_to_id}", user_id=current_user.id)
         db.add(Notification(title="New task assigned", message=f"You have been assigned: {title}",
@@ -860,7 +904,8 @@ async def extend_deadline(
 async def update_task(
     *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
     task_id: int, title: str = None, description: str = None, status: str = None,
-    priority: str = None, deadline: str = None, start_date: str = None,
+    priority: str = None, ceo_priority: Optional[str] = None,
+    deadline: str = None, start_date: str = None,
     estimated_hours: float = None, assigned_to_id: int = None,
     reviewer_id: int = None, progress: float = None,
     project_id: int = None, quarter_id: int = None, parent_id: int = None,
@@ -902,7 +947,32 @@ async def update_task(
         await _add_history(db, task_id, "status_changed", f"Status: {old} → {status}", old_val=old, new_val=status, user_id=current_user.id)
         await _sync_task_status_to_issue(db, task, status)
     if priority is not None:
-        task.priority = priority
+        if str(priority).strip().upper() in _CEO_PRIORITY_RANK:
+            ceo_priority = str(priority).strip().upper()
+        elif str(priority).strip() == "" and ceo_priority is None:
+            ceo_priority = ""
+        else:
+            task.priority = priority
+    if ceo_priority is not None:
+        if not is_ceo(current_user):
+            raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+        old_cp = task.ceo_priority
+        new_cp = _clean_ceo_priority(ceo_priority)
+        if new_cp != old_cp:
+            task.ceo_priority = new_cp
+            task.ceo_priority_set_at = datetime.utcnow() if new_cp else None
+            task.ceo_priority_set_by_id = current_user.id if new_cp else None
+            raised = bool(new_cp) and (old_cp is None or _CEO_PRIORITY_RANK[new_cp] < _CEO_PRIORITY_RANK[old_cp])
+            target_uid = assigned_to_id if (assigned_to_id and assigned_to_id != 0) else task.assigned_to_id
+            if raised and target_uid and target_uid != current_user.id:
+                who = current_user.full_name or current_user.email
+                db.add(Notification(
+                    title=f"{new_cp} priority: {task.title}",
+                    message=f'{who} marked "{task.title}" as {new_cp} priority.',
+                    type=NotificationTypeEnum.priority,
+                    user_id=target_uid,
+                    link=cos_codes.task_link(task.id),
+                ))
     # first-time deadline (changing an existing one was refused above)
     if deadline is not None and not task.deadline:
         new_dl = deadline if deadline != "" else None
@@ -1009,11 +1079,34 @@ async def update_task(
 
     if progress is not None:
         task.progress = progress
-        
-    if task.parent_id:
-        await _update_parent_task(db, task.parent_id, current_user.id)
-    if old_parent_id and old_parent_id != task.parent_id:
-        await _update_parent_task(db, old_parent_id, current_user.id)
+
+    needs_progress_recalc = any(x is not None for x in (status, progress, project_id, parent_id))
+    is_schedule_only = (
+        not needs_progress_recalc
+        and all(
+            x is None
+            for x in (
+                title,
+                description,
+                priority,
+                ceo_priority,
+                deadline,
+                start_date,
+                estimated_hours,
+                assigned_to_id,
+                reviewer_id,
+                quarter_id,
+                actual_completion_date,
+                extended_time,
+            )
+        )
+    )
+
+    if needs_progress_recalc:
+        if task.parent_id:
+            await _update_parent_task(db, task.parent_id, current_user.id)
+        if old_parent_id and old_parent_id != task.parent_id:
+            await _update_parent_task(db, old_parent_id, current_user.id)
 
     # Notify users mentioned in description if description was updated
     if description is not None and description.strip():
@@ -1030,19 +1123,31 @@ async def update_task(
         
     await db.commit()
     
-    if task.project_id:
-        await _recalculate_project_progress(db, task.project_id)
-    if old_project_id and old_project_id != task.project_id:
-        await _recalculate_project_progress(db, old_project_id)
-        
-    if task.parent_id:
-        await _recalculate_parent_progress(db, task.parent_id)
-    if old_parent_id and old_parent_id != task.parent_id:
-        await _recalculate_parent_progress(db, old_parent_id)
-        
+    if needs_progress_recalc:
+        if task.project_id:
+            await _recalculate_project_progress(db, task.project_id)
+        if old_project_id and old_project_id != task.project_id:
+            await _recalculate_project_progress(db, old_project_id)
+            
+        if task.parent_id:
+            await _recalculate_parent_progress(db, task.parent_id)
+        if old_parent_id and old_parent_id != task.parent_id:
+            await _recalculate_parent_progress(db, old_parent_id)
+
+    await publish_live_event("task_updated", {"task_id": task.id, "actor_id": current_user.id})
+    if is_schedule_only:
+        fast_cache = {
+            "users": {},
+            "projects": {},
+            "visited": set(),
+            "history_lookup": {task.id: {}},
+            "date_history_lookup": {task.id: []},
+            "deadline_stats_lookup": {task.id: {}},
+        }
+        return success_response(data=await _serialize_task(db, task, load_subtasks=False, cache=fast_cache))
+
     r = await db.execute(select(Task).options(selectinload(Task.subtasks)).filter(Task.id == task_id))
     task = r.scalars().first()
-    await publish_live_event("task_updated", {"task_id": task.id, "actor_id": current_user.id})
     return success_response(data=await _serialize_task(db, task))
 
 

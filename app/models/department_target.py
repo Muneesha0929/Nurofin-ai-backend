@@ -192,3 +192,15 @@ class PrioritySeen(Base):
     objective_id = Column(Integer, ForeignKey("cos_objective.id"), nullable=False)
     priority = Column(String, nullable=False)
     seen_on = Column(String, nullable=False)  # YYYY-MM-DD
+
+
+class TaskPrioritySeen(Base):
+    """The popup for a CEO-prioritised task was shown to this user (and acknowledged) on `seen_on`."""
+    __tablename__ = "cos_task_priority_seen"
+    __table_args__ = (UniqueConstraint("user_id", "task_id", name="uix_cos_task_priority_seen"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("user.id"), nullable=False, index=True)
+    task_id = Column(Integer, ForeignKey("task.id"), nullable=False)
+    priority = Column(String, nullable=False)
+    seen_on = Column(String, nullable=False)  # YYYY-MM-DD

@@ -20,6 +20,7 @@ from app.core.live_events import publish_live_event
 from app.services.issue_assignment import auto_assign_fields
 from app.services.issue_external import build_track_member_clause, can_view_issue, external_brief
 from app.services.issue_callbacks import schedule_status_callback
+from app.services.mentions import extract_mentioned_users
 
 router = APIRouter()
 
@@ -271,6 +272,17 @@ async def create_issue(
             user_id=data["assigned_user_id"],
             link=f"/issues?id={db_issue.id}",
         ))
+    if db_issue.description:
+        mentioned = await extract_mentioned_users(db, db_issue.description)
+        for mu in mentioned:
+            if mu.id != current_user.id and mu.id != data.get("assigned_user_id"):
+                db.add(Notification(
+                    title=f"Tagged in issue by {current_user.full_name or 'a teammate'}",
+                    message=f"{current_user.full_name or 'A teammate'} tagged you in '{db_issue.title}': {db_issue.description[:120]}",
+                    type=NotificationTypeEnum.project_update,
+                    user_id=mu.id,
+                    link=f"/issues?id={db_issue.id}",
+                ))
 
     await db.commit()
     loaded = await _load_issue(db, db_issue.id)
@@ -544,6 +556,16 @@ async def create_followup(
             user_id=issue.assigned_user_id,
             link=f"/issues?id={issue.id}",
         ))
+    mentioned = await extract_mentioned_users(db, followup_in.message or "")
+    for mu in mentioned:
+        if mu.id not in (current_user.id, issue.reported_by_id, issue.assigned_user_id):
+            db.add(Notification(
+                title=f"Tagged in issue follow-up by {current_user.full_name or 'a teammate'}",
+                message=f"{current_user.full_name or 'A teammate'} tagged you on '{issue.title}': {(followup_in.message or '')[:120]}",
+                type=NotificationTypeEnum.project_update,
+                user_id=mu.id,
+                link=f"/issues?id={issue.id}",
+            ))
 
     await db.commit()
     loaded_followup = await db.get(IssueFollowup, db_followup.id)
