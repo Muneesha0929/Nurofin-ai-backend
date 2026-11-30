@@ -186,7 +186,7 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         "created_at": _iso_utc(t.created_at),
         "transfer_date": transfer_date,
         "transfer_to_name": transfer_to_name,
-        "actual_completion_date": t.actual_completion_date,
+        "actual_completion_date": valid_date(t.actual_completion_date) or (str(t.actual_completion_date).strip()[:10] if t.actual_completion_date else None),
         "completion_date_history": date_history,
         "extended_time": t.extended_time,
         "scheduled_date": t.scheduled_date,
@@ -209,6 +209,24 @@ async def _add_history(db: AsyncSession, task_id: int, action: str, desc: str = 
                        old_val: str = None, new_val: str = None, user_id: int = None):
     db.add(TaskHistory(task_id=task_id, action=action, description=desc,
                        old_value=old_val, new_value=new_val, performed_by_id=user_id))
+
+
+async def _ensure_completion_date(db: AsyncSession, task: Task, status: Optional[str], user_id: int) -> None:
+    """Default actual_completion_date to today (YYYY-MM-DD IST) when completed without a valid date."""
+    if status not in ("completed", "done") or valid_date(task.actual_completion_date):
+        return
+    old_acd = task.actual_completion_date
+    today_iso = cos_today().isoformat()
+    task.actual_completion_date = today_iso
+    await _add_history(
+        db,
+        task.id,
+        "actual_completion_date_changed",
+        f"Actual Completion Date: {old_acd or 'Not set'} → {today_iso}",
+        old_val=old_acd,
+        new_val=today_iso,
+        user_id=user_id,
+    )
 
 
 async def _recalculate_project_progress(db: AsyncSession, project_id: Optional[int]):
@@ -293,6 +311,7 @@ async def _update_parent_task(db: AsyncSession, parent_id: int, user_id: int):
     if old_status != new_status:
         parent.status = new_status
         await _add_history(db, parent_id, "status_changed", f"Status: {old_status} → {new_status} (auto-derived from subtasks)", old_val=old_status, new_val=new_status, user_id=user_id)
+        await _ensure_completion_date(db, parent, new_status, user_id)
     db.add(parent)
     await db.flush()
 
@@ -638,10 +657,15 @@ async def create_task(
 
     actual_scheduled_date = (None if scheduled_date == "" else scheduled_date) or actual_deadline
     if scheduled_start_time and scheduled_start_time != "":
-        actual_scheduled_start = scheduled_start_time
-        actual_scheduled_end = (None if scheduled_end_time == "" else scheduled_end_time) or "10:00"
+        actual_scheduled_start = scheduled_start_time[:5]
+        if scheduled_end_time and scheduled_end_time != "":
+            actual_scheduled_end = scheduled_end_time[:5]
+        else:
+            from app.core.scheduling import _add_one_hour, _normalize_hhmm
+            norm_s = _normalize_hhmm(actual_scheduled_start)
+            actual_scheduled_end = _add_one_hour(norm_s) if norm_s else "10:00"
     else:
-        slot_date = actual_scheduled_date or datetime.utcnow().strftime("%Y-%m-%d")
+        slot_date = actual_scheduled_date or cos_today().isoformat()
         actual_scheduled_start, actual_scheduled_end = await find_next_free_slot(
             db, actual_assigned_to_id, slot_date
         )
@@ -942,7 +966,7 @@ async def update_task(
     if description is not None:
         task.description = description if description != "" else None
     if status is not None:
-        old = task.status.value if task.status else None
+        old = task.status.value if hasattr(task.status, "value") else task.status
         task.status = status
         await _add_history(db, task_id, "status_changed", f"Status: {old} → {status}", old_val=old, new_val=status, user_id=current_user.id)
         await _sync_task_status_to_issue(db, task, status)
@@ -992,7 +1016,7 @@ async def update_task(
         task.scheduled_end_time = scheduled_end_time if scheduled_end_time != "" else None
     if actual_completion_date is not None:
         old_acd = task.actual_completion_date
-        new_acd = actual_completion_date if actual_completion_date != "" else None
+        new_acd = (valid_date(actual_completion_date) or actual_completion_date.strip()[:10]) if actual_completion_date != "" else None
         if new_acd != old_acd:
             task.actual_completion_date = new_acd
             await _add_history(
@@ -1004,6 +1028,7 @@ async def update_task(
                 new_val=new_acd,
                 user_id=current_user.id,
             )
+    await _ensure_completion_date(db, task, status, current_user.id)
     if extended_time is not None:
         task.extended_time = extended_time
         # Propagate deadline to subtasks
@@ -1195,9 +1220,10 @@ async def bulk_status(
     parent_ids = set()
     project_ids = set()
     for task in tasks:
-        old = task.status.value if task.status else None
+        old = task.status.value if hasattr(task.status, "value") else task.status
         task.status = status
         await _add_history(db, task.id, "status_changed", f"Status: {old} → {status}", old_val=old, new_val=status, user_id=current_user.id)
+        await _ensure_completion_date(db, task, status, current_user.id)
         if task.parent_id:
             parent_ids.add(task.parent_id)
         if task.project_id:
@@ -1221,12 +1247,13 @@ async def update_status(
     task = r.scalars().first()
     if not task:
         return error_response(message="Task not found")
-    old = task.status.value if task.status else None
+    old = task.status.value if hasattr(task.status, "value") else task.status
     task.status = status
     desc = f"Status: {old} → {status}"
     if status == "blocked" and reason:
         desc += f" (Reason: {reason})"
     await _add_history(db, task_id, "status_changed", desc, old_val=old, new_val=status, user_id=current_user.id)
+    await _ensure_completion_date(db, task, status, current_user.id)
     await _sync_task_status_to_issue(db, task, status)
     if task.parent_id:
         await _update_parent_task(db, task.parent_id, current_user.id)

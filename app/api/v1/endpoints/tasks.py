@@ -13,7 +13,7 @@ from app.schemas.task import TaskCreate, TaskUpdate, Task as TaskSchema
 from app.core.responses import APIResponse, success_response, error_response
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
-from app.services.cos_access import is_ceo
+from app.services.cos_access import cos_today, is_ceo, valid_date
 from app.services.knowledge_indexer import KnowledgeIndexer
 from app.services.mentions import extract_mentioned_users
 
@@ -51,19 +51,20 @@ async def read_tasks(
     result = await db.execute(stmt.offset(skip).limit(limit))
     tasks = result.scalars().all()
     
-    from datetime import datetime, timedelta
-    today_str = datetime.now().strftime('%Y-%m-%d')
+    from datetime import timedelta
+    today_d = cos_today()
+    today_str = today_d.isoformat()
+    rollover_d = today_d + timedelta(days=1) if today_d.weekday() == 6 else today_d
+    rollover_str = rollover_d.isoformat()
     pushed_any = False
     for t in tasks:
         if t.assigned_to_id == current_user.id and str(t.status).split('.')[-1] not in ["completed", "done"]:
             date_to_check = t.scheduled_date
             if not date_to_check and t.deadline:
                 date_to_check = t.deadline.split('T')[0] if isinstance(t.deadline, str) else t.deadline.strftime('%Y-%m-%d')
-            if date_to_check and date_to_check < today_str:
-                d = datetime.now()
-                if d.weekday() == 6:
-                    d += timedelta(days=1)
-                t.scheduled_date = d.strftime('%Y-%m-%d')
+            if date_to_check and str(date_to_check)[:10] < today_str:
+                # Preserve yesterday's time slot (do not force 09:00-10:00 on rollover)
+                t.scheduled_date = rollover_str
                 t.pushed_to_next_day = True
                 pushed_any = True
     if pushed_any:
@@ -270,8 +271,7 @@ async def create_task(
             task_data["ceo_priority_set_at"] = _dt_cp.utcnow()
             task_data["ceo_priority_set_by_id"] = current_user.id
         if not task_data.get("scheduled_start_time"):
-            from datetime import datetime as _dt
-            slot_date = task_data.get("scheduled_date") or date_str or _dt.utcnow().strftime("%Y-%m-%d")
+            slot_date = task_data.get("scheduled_date") or date_str or cos_today().isoformat()
             st, et = await find_next_free_slot(db, task_data.get("assigned_to_id"), str(slot_date)[:10])
             task_data["scheduled_start_time"] = st
             if not task_data.get("scheduled_end_time"):
@@ -392,26 +392,20 @@ async def update_task(
     if "deadline" in update_data and update_data["deadline"] == "":
         update_data["deadline"] = None
     
-    # Ensure actual_completion_date is a datetime object
-    if "actual_completion_date" in update_data and isinstance(update_data["actual_completion_date"], str):
-        try:
-            from datetime import datetime
-            # Handle both "YYYY-MM-DD" and ISO format strings
-            date_str = update_data["actual_completion_date"]
-            if 'T' in date_str:
-                update_data["actual_completion_date"] = datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-            else:
-                update_data["actual_completion_date"] = datetime.strptime(date_str, '%Y-%m-%d')
-        except ValueError:
-            pass # fallback to string, let sqlalchemy handle or fail
+    # Normalize actual_completion_date to YYYY-MM-DD string (column is VARCHAR)
+    if "actual_completion_date" in update_data:
+        raw_acd = update_data["actual_completion_date"]
+        if hasattr(raw_acd, "strftime"):
+            update_data["actual_completion_date"] = raw_acd.strftime("%Y-%m-%d")
+        elif isinstance(raw_acd, str):
+            update_data["actual_completion_date"] = valid_date(raw_acd) if raw_acd.strip() else None
 
     for field, value in update_data.items():
         setattr(task, field, value)
         
     if update_data.get("status") in [TaskStatusEnum.completed, "completed", "done"]:
-        if not task.actual_completion_date:
-            from datetime import datetime
-            task.actual_completion_date = datetime.utcnow()
+        if not valid_date(task.actual_completion_date):
+            task.actual_completion_date = cos_today().isoformat()
     elif update_data.get("status") and update_data.get("status") not in [TaskStatusEnum.completed, "completed", "done"]:
         task.actual_completion_date = None
 

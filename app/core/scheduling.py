@@ -49,6 +49,9 @@ STANDARD_ONE_HOUR_SLOTS: Tuple[Tuple[str, str], ...] = (
     ("15:00", "16:00"),
     ("16:00", "17:00"),
     ("17:00", "18:00"),
+    ("18:00", "19:00"),
+    ("19:00", "20:00"),
+    ("20:00", "21:00"),
 )
 
 
@@ -66,40 +69,52 @@ def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
     return None
 
 
+def _add_one_hour(start_hhmm: str) -> str:
+    h, m = map(int, start_hhmm.split(":"))
+    return f"{min(h + 1, 23):02d}:{m:02d}"
+
+
 async def find_next_free_slot(
     db: AsyncSession,
     user_id: Optional[int],
     target_date: Optional[str],
+    exclude_task_id: Optional[int] = None,
 ) -> Tuple[str, str]:
     """
-    Find the first non-overlapping 1-hour slot (09:00..18:00) on target_date
+    Find the first non-overlapping 1-hour slot (09:00..21:00) on target_date
     for user_id, skipping both active scheduled tasks and non-cancelled meetings.
     """
     if not user_id or not target_date:
-        return ("09:00", "10:00")
+        return ("10:00", "11:00")
 
     day_str = str(target_date)[:10]
+    from sqlalchemy import and_
     from app.models.task import Task, TaskStatusEnum
     from app.models.meeting import Meeting, MeetingStatusEnum
 
     occupied: list[Tuple[str, str]] = []
 
-    task_rows = (
-        await db.execute(
-            select(Task).filter(
-                Task.is_deleted == False,
-                Task.assigned_to_id == user_id,
-                Task.status != TaskStatusEnum.completed,
-                or_(Task.scheduled_date == day_str, Task.deadline == day_str),
-            )
-        )
-    ).scalars().all()
+    task_q = select(Task).filter(
+        Task.is_deleted == False,
+        or_(
+            Task.assigned_to_id == user_id,
+            and_(Task.assigned_to_id.is_(None), Task.assigned_by_id == user_id),
+        ),
+        Task.status != TaskStatusEnum.completed,
+        or_(
+            Task.scheduled_date == day_str,
+            Task.scheduled_date.like(f"{day_str}%"),
+            and_(Task.scheduled_date.is_(None), Task.deadline.like(f"{day_str}%")),
+        ),
+    )
+    if exclude_task_id:
+        task_q = task_q.filter(Task.id != exclude_task_id)
+    task_rows = (await db.execute(task_q)).scalars().all()
     for t in task_rows:
         st = _normalize_hhmm(t.scheduled_start_time)
         et = _normalize_hhmm(t.scheduled_end_time)
         if st and not et:
-            h, m = map(int, st.split(":"))
-            et = f"{min(h + 1, 23):02d}:{m:02d}"
+            et = _add_one_hour(st)
         if st and et:
             occupied.append((st, et))
 
@@ -124,8 +139,7 @@ async def find_next_free_slot(
         st = _normalize_hhmm(getattr(m, "start_time", None))
         et = _normalize_hhmm(getattr(m, "end_time", None))
         if st and not et:
-            h, mm = map(int, st.split(":"))
-            et = f"{min(h + 1, 23):02d}:{mm:02d}"
+            et = _add_one_hour(st)
         if st and et:
             occupied.append((st, et))
 
@@ -133,4 +147,4 @@ async def find_next_free_slot(
         if not any(is_overlapping(slot_start, slot_end, occ_s, occ_e) for occ_s, occ_e in occupied):
             return (slot_start, slot_end)
 
-    return ("09:00", "10:00")
+    return ("18:00", "19:00")

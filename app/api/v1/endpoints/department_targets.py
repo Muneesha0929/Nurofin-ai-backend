@@ -1546,6 +1546,9 @@ async def resolve_code(
                 "priority": objectives[-1].priority if objectives else None,
                 "task_priority": _status(t.priority) if t.priority else None,
                 "owner": n.get("assignee") if n else user_brief(await db.get(User, t.assigned_to_id) if t.assigned_to_id else None),
+                "scheduled_date": t.scheduled_date,
+                "scheduled_start_time": t.scheduled_start_time,
+                "scheduled_end_time": t.scheduled_end_time,
                 "objective_id": objectives[-1].id, "task_id": t.id, "link": cos_codes.task_link(t.id),
                 "can_edit": access["edit"]}
         if not n:

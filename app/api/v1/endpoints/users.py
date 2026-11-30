@@ -453,85 +453,89 @@ async def check_availability(
     current_user: User = Depends(deps.get_current_user)
 ) -> Any:
     from app.models.meeting import MeetingStatusEnum
+    from app.models.task import TaskStatusEnum
+    from app.core.scheduling import _add_one_hour, _normalize_hhmm, format_conflict, is_overlapping
     from sqlalchemy import or_, and_
 
-    # 1. Check Meetings where user is a PARTICIPANT (not declined)
+    day_str = str(date)[:10]
+    req_s = _normalize_hhmm(start_time) or start_time[:5]
+    req_e = _normalize_hhmm(end_time) or end_time[:5]
+
+    def _slot_range(raw_s: Optional[str], raw_e: Optional[str]) -> Optional[tuple[str, str]]:
+        s = _normalize_hhmm(raw_s)
+        if not s:
+            return None
+        e = _normalize_hhmm(raw_e) or _add_one_hour(s)
+        return (s, e)
+
+    # 1. Check all non-cancelled/non-completed Meetings on day_str where user is host OR non-declined participant
     meetings_res = await db.execute(
-        select(Meeting).join(MeetingParticipant).filter(
-            MeetingParticipant.user_id == user_id,
-            MeetingParticipant.status != ParticipantStatusEnum.declined,
-            Meeting.date == date,
+        select(Meeting)
+        .options(selectinload(Meeting.participant_entries))
+        .filter(
+            Meeting.date == day_str,
             Meeting.is_deleted == False,
-            Meeting.status != MeetingStatusEnum.cancelled,
-            Meeting.status != MeetingStatusEnum.completed,
+            Meeting.status.notin_([MeetingStatusEnum.cancelled, MeetingStatusEnum.completed]),
             Meeting.start_time.isnot(None),
-            Meeting.end_time.isnot(None),
             Meeting.start_time != '',
-            Meeting.end_time != '',
-            and_(Meeting.start_time < end_time, Meeting.end_time > start_time)
         )
     )
-    conflicting_meetings = list(meetings_res.scalars().all())
+    day_user_meetings = []
+    conflicting_meetings = []
+    for m in meetings_res.scalars().all():
+        is_member = m.owner_id == user_id or any(
+            p.user_id == user_id and (getattr(p.status, "value", p.status) != "declined")
+            for p in (m.participant_entries or [])
+        )
+        if not is_member:
+            continue
+        rng = _slot_range(m.start_time, m.end_time)
+        if not rng:
+            continue
+        day_user_meetings.append((m, rng[0], rng[1]))
+        if is_overlapping(req_s, req_e, rng[0], rng[1]):
+            conflicting_meetings.append((m, rng[0], rng[1]))
 
-    # Also check meetings where user is the OWNER (host)
-    owner_meetings_res = await db.execute(
-        select(Meeting).filter(
-            Meeting.owner_id == user_id,
-            Meeting.date == date,
-            Meeting.is_deleted == False,
-            Meeting.status != MeetingStatusEnum.cancelled,
-            Meeting.status != MeetingStatusEnum.completed,
-            Meeting.start_time.isnot(None),
-            Meeting.end_time.isnot(None),
-            Meeting.start_time != '',
-            Meeting.end_time != '',
-            and_(Meeting.start_time < end_time, Meeting.end_time > start_time)
-        )
-    )
-    existing_ids = {m.id for m in conflicting_meetings}
-    for m in owner_meetings_res.scalars().all():
-        if m.id not in existing_ids:
-            conflicting_meetings.append(m)
+    # 2. Check all active Tasks across the whole DB for user_id on day_str
+    task_filters = [
+        or_(
+            Task.assigned_to_id == user_id,
+            and_(Task.assigned_to_id.is_(None), Task.assigned_by_id == user_id)
+        ),
+        or_(
+            Task.scheduled_date == day_str,
+            Task.scheduled_date.like(f"{day_str}%"),
+            and_(Task.scheduled_date.is_(None), Task.deadline.like(f"{day_str}%")),
+            and_(Task.scheduled_date.is_(None), Task.start_date.like(f"{day_str}%")),
+        ),
+        Task.is_deleted == False,
+        Task.status != TaskStatusEnum.completed,
+        Task.scheduled_start_time.isnot(None),
+        Task.scheduled_start_time != '',
+    ]
+    if exclude_task_id:
+        task_filters.append(Task.id != exclude_task_id)
 
-    # 2. Check Tasks Time Blocks — only tasks that HAVE both start and end times set
-    from app.models.task import TaskStatusEnum
-    tasks_res = await db.execute(
-        select(Task).filter(
-            or_(
-                Task.assigned_to_id == user_id,
-                and_(Task.assigned_to_id.is_(None), Task.assigned_by_id == user_id)
-            ),
-            or_(
-                Task.scheduled_date == date,
-                Task.scheduled_date.like(f"{date}%"),
-                and_(Task.scheduled_date.is_(None), Task.deadline.like(f"{date}%")),
-                and_(Task.scheduled_date.is_(None), Task.start_date.like(f"{date}%"))
-            ),
-            Task.is_deleted == False,
-            Task.status != TaskStatusEnum.completed,
-            Task.scheduled_start_time.isnot(None),
-            Task.scheduled_end_time.isnot(None),
-            Task.scheduled_start_time != '',
-            Task.scheduled_end_time != '',
-            Task.id != exclude_task_id if exclude_task_id else True,
-            and_(Task.scheduled_start_time < end_time, Task.scheduled_end_time > start_time)
-        )
-    )
-    conflicting_tasks = tasks_res.scalars().all()
-    
-    
+    tasks_res = await db.execute(select(Task).filter(*task_filters))
+    day_user_tasks = []
+    conflicting_tasks = []
+    for t in tasks_res.scalars().all():
+        rng = _slot_range(t.scheduled_start_time, t.scheduled_end_time)
+        if not rng:
+            continue
+        day_user_tasks.append((t, rng[0], rng[1]))
+        if is_overlapping(req_s, req_e, rng[0], rng[1]):
+            conflicting_tasks.append((t, rng[0], rng[1]))
+
     # Build conflicts array
     conflicts = []
-    from app.core.scheduling import format_conflict
-    
-    for m in conflicting_meetings:
-        conflicts.append(format_conflict("meeting", m.id, "nurofin", m.title, m.start_time, m.end_time))
-        
-    for t in conflicting_tasks:
-        conflicts.append(format_conflict("task", t.id, "nurofin", t.title, t.scheduled_start_time, t.scheduled_end_time))
-        
+    for m, ms, me in conflicting_meetings:
+        conflicts.append(format_conflict("meeting", m.id, "nurofin", m.title, ms, me))
+    for t, ts, te in conflicting_tasks:
+        conflicts.append(format_conflict("task", t.id, "nurofin", t.title, ts, te))
+
     is_busy = len(conflicting_meetings) > 0 or len(conflicting_tasks) > 0
-    
+
     reasons = []
     if conflicting_meetings:
         reasons.append("busy with meetings")
@@ -629,53 +633,44 @@ async def check_availability(
         try:
             from datetime import datetime
             from app.api.v1.endpoints.meetings import get_alternative_times
-            
-            req_start_dt = datetime.strptime(start_time, "%H:%M")
-            req_end_dt = datetime.strptime(end_time, "%H:%M")
+
+            req_start_dt = datetime.strptime(req_s, "%H:%M")
+            req_end_dt = datetime.strptime(req_e, "%H:%M")
             duration_mins = int((req_end_dt - req_start_dt).total_seconds() / 60)
             if duration_mins <= 0:
                 duration_mins = 60
-                
-            # Get all busy blocks for the user on this date
-            day_meetings_res = await db.execute(
-                select(Meeting).join(MeetingParticipant).filter(
-                    MeetingParticipant.user_id == user_id,
-                    MeetingParticipant.status != ParticipantStatusEnum.declined,
-                    Meeting.date == date,
-                    Meeting.is_deleted == False,
-                    Meeting.status != MeetingStatusEnum.cancelled,
-                    Meeting.status != MeetingStatusEnum.completed
-                )
-            )
-            day_tasks_res = await db.execute(
-                select(Task).filter(
-                    Task.assigned_to_id == user_id,
-                    Task.scheduled_date == date,
-                    Task.is_deleted == False,
-                    Task.status != TaskStatusEnum.completed
-                )
-            )
-            
+
             busy_blocks = []
-            for m in day_meetings_res.scalars().all():
-                busy_blocks.append({"start_time": m.start_time, "end_time": m.end_time})
-            for t in day_tasks_res.scalars().all():
-                if t.scheduled_start_time and t.scheduled_end_time:
-                    busy_blocks.append({"start_time": t.scheduled_start_time, "end_time": t.scheduled_end_time})
-                    
+            for _, ms, me in day_user_meetings:
+                busy_blocks.append({"start_time": ms, "end_time": me})
+            for _, ts, te in day_user_tasks:
+                busy_blocks.append({"start_time": ts, "end_time": te})
+
             for bbg in busy_blocks_google:
                 try:
-                    s_str = datetime.fromisoformat(bbg['start'].replace('Z', '+00:00')).strftime("%H:%M")
-                    e_str = datetime.fromisoformat(bbg['end'].replace('Z', '+00:00')).strftime("%H:%M")
+                    s_str = bbg['start'][:5]
+                    e_str = bbg['end'][:5]
                     busy_blocks.append({"start_time": s_str, "end_time": e_str})
-                except:
+                except Exception:
                     pass
-                    
-            alternative_times = get_alternative_times(busy_blocks, date, duration_mins)
+
+            # Suggest slots at/after the requested end time first (e.g. 11:00 after a 10:00-11:00 meeting),
+            # then fall back to earlier slots on the same day or next day.
+            later_start_h = min(max(9, req_end_dt.hour), 20)
+            later_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=later_start_h, end_hour=21)
+            earlier_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=9, end_hour=21)
+            seen_slots = set()
+            merged = []
+            for alt in [*later_alts, *earlier_alts]:
+                key = (alt.get("date"), alt.get("start_time"), alt.get("end_time"))
+                if key not in seen_slots:
+                    seen_slots.add(key)
+                    merged.append(alt)
+            alternative_times = merged[:5]
         except Exception as e:
             print(f"Error calculating alternative times: {e}")
             pass
-        
+
     return success_response(
         data={"is_busy": is_busy, "reasons": reasons, "conflicts": conflicts, "status_color": status_color, "alternative_times": alternative_times},
         message="Availability checked successfully"
