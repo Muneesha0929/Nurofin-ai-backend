@@ -13,7 +13,7 @@ from app.schemas.task import TaskCreate, TaskUpdate, Task as TaskSchema
 from app.core.responses import APIResponse, success_response, error_response
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
-from app.services.cos_access import cos_today, is_ceo, valid_date
+from app.services.cos_access import cos_today, is_ceo, pushed_dates_for_tasks, record_task_push, valid_date
 from app.services.knowledge_indexer import KnowledgeIndexer
 from app.services.mentions import extract_mentioned_users
 
@@ -64,15 +64,21 @@ async def read_tasks(
                 date_to_check = t.deadline.split('T')[0] if isinstance(t.deadline, str) else t.deadline.strftime('%Y-%m-%d')
             if date_to_check and str(date_to_check)[:10] < today_str:
                 # Preserve yesterday's time slot (do not force 09:00-10:00 on rollover)
+                prev_date = str(date_to_check)[:10]
                 t.scheduled_date = rollover_str
                 t.pushed_to_next_day = True
+                record_task_push(db, t.id, prev_date, rollover_str, current_user.id)
                 pushed_any = True
     if pushed_any:
         await db.commit()
         
+    pushed_map = await pushed_dates_for_tasks(db, tasks)
     data = []
     for t in tasks:
         d = TaskSchema.from_orm(t).dict()
+        pinfo = pushed_map.get(t.id) or {}
+        d["pushed_from_date"] = pinfo.get("from")
+        d["pushed_to_date"] = pinfo.get("to")
         try:
             d["has_subtasks"] = len([s for s in t.subtasks if not s.is_deleted]) > 0
         except Exception:
@@ -362,6 +368,7 @@ async def update_task(
         
     old_project_id = task.project_id
     old_assigned_to_id = task.assigned_to_id
+    prev_push_from = valid_date(task.scheduled_date) or valid_date(task.deadline)
     update_data = task_in.dict(exclude_unset=True)
 
     if "ceo_priority" in update_data:
@@ -402,6 +409,10 @@ async def update_task(
 
     for field, value in update_data.items():
         setattr(task, field, value)
+        
+    if update_data.get("pushed_to_next_day"):
+        new_push_to = valid_date(task.scheduled_date) or valid_date(task.deadline)
+        record_task_push(db, task.id, prev_push_from, new_push_to, current_user.id)
         
     if update_data.get("status") in [TaskStatusEnum.completed, "completed", "done"]:
         if not valid_date(task.actual_completion_date):
@@ -499,12 +510,15 @@ async def update_task(
                         if new_h >= 24:
                             new_h -= 24
                             from datetime import datetime, timedelta
+                            prev_st_date = valid_date(st_task.scheduled_date) or valid_date(st_task.deadline)
                             d = datetime.strptime(st_task.scheduled_date, "%Y-%m-%d")
                             d += timedelta(days=1)
                             if d.weekday() == 6:
                                 d += timedelta(days=1)
-                            st_task.scheduled_date = d.strftime("%Y-%m-%d")
+                            new_st_date = d.strftime("%Y-%m-%d")
+                            st_task.scheduled_date = new_st_date
                             st_task.pushed_to_next_day = True
+                            record_task_push(db, st_task.id, prev_st_date, new_st_date, current_user.id)
                         st_task.scheduled_start_time = f"{new_h:02d}:{m:02d}"
                     if st_task.scheduled_end_time:
                         parts = st_task.scheduled_end_time.split(':')
@@ -546,9 +560,14 @@ async def update_task(
     # Reload with relationships to avoid lazy loading issues in serialization
     res = await db.execute(select(Task).options(selectinload(Task.assigned_to), selectinload(Task.assigned_by)).filter(Task.id == id))
     task_loaded = res.scalars().first()
+    pushed_map = await pushed_dates_for_tasks(db, [task_loaded] if task_loaded else [])
     await publish_live_event("task_updated", {"task_id": task.id, "actor_id": current_user.id})
 
-    return success_response(data=TaskSchema.from_orm(task_loaded).dict(), message="Task updated")
+    d = TaskSchema.from_orm(task_loaded).dict()
+    pinfo = pushed_map.get(task_loaded.id) or {}
+    d["pushed_from_date"] = pinfo.get("from")
+    d["pushed_to_date"] = pinfo.get("to")
+    return success_response(data=d, message="Task updated")
 
 @router.delete("/{id}", response_model=APIResponse)
 async def delete_task(

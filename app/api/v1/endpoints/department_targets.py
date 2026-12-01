@@ -678,15 +678,10 @@ async def overview(
         unread = d.hod_id == current_user.id and is_unread_for_hod(t)
         if unread:
             new_targets.append({"department_id": d.id, "department_name": d.name, "objectives": stats["objectives"]})
-        # totals and progress above stay company-wide; the department cards are for people in them,
-        # plus any unassigned objectives/sub-objectives shown to everyone
+        # Totals and progress above stay company-wide; department cards are strictly for people in them
+        # (members, HOD, or Director/CEO). Never leak other departments' names to non-members.
         if can_see(current_user, d):
             departments.append({**dept_payload(d), **target_payload(t), **stats, "objectives_tree": tree, "new_for_me": unread})
-        else:
-            unassigned_tree = _filter_unassigned_tree(tree)
-            if unassigned_tree:
-                u_stats = summarize(unassigned_tree)
-                departments.append({**dept_payload(d), **target_payload(t), **u_stats, "objectives_tree": unassigned_tree, "new_for_me": False})
 
     widgets = (await db.execute(
         select(CompanyWidget).filter(CompanyWidget.fiscal_year == fy, CompanyWidget.quarter_number == q, CompanyWidget.is_deleted == False)
@@ -744,13 +739,8 @@ async def list_departments(
         .filter(TargetDepartment.is_deleted == False)
         .order_by(TargetDepartment.name)
     )).scalars().all()
-    unassigned_depts = set((await db.execute(
-        select(DepartmentObjective.department_id)
-        .filter(DepartmentObjective.is_deleted == False, DepartmentObjective.owner_id == None)
-        .distinct()
-    )).scalars().all())
     return success_response(
-        data=[dept_payload(d) for d in depts if can_see(current_user, d) or d.id in unassigned_depts],
+        data=[dept_payload(d) for d in depts if can_see(current_user, d)],
         message="Departments fetched",
     )
 
@@ -859,14 +849,13 @@ async def department_detail(
 ) -> Any:
     """One department with all four quarters of a financial year (default: the current FY)."""
     dept = await get_department(db, dept_id)
-    can_view_dept = can_see(current_user, dept)
+    require_see(current_user, dept)
+    can_view_dept = True
     fy = fiscal_year or current_quarter()[0]
     check_quarter(fy, 1)
     today = date.today().isoformat()
 
     objs = await objectives_for(db, [dept_id], fy)
-    if not can_view_dept and not _has_unassigned_in_dept(objs):
-        raise HTTPException(status_code=403, detail="You are not part of this department.")
 
     targets = {
         t.quarter_number: t
@@ -1088,52 +1077,130 @@ async def create_objective(
 PRIORITY_RANK = {"P1": 1, "P2": 2, "P3": 3}
 
 
-async def priority_recipients(db: AsyncSession, objectives: List[DepartmentObjective]) -> Dict[int, set]:
-    """{objective_id: user ids who should see its priority}: its owner, the owners of its sub-objectives,
-    the assignees of tasks linked to it or to its sub-objectives, and the department HOD. Three queries for any number of objectives."""
-    if not objectives:
+def _iter_open_tasks_tree(task_nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Flatten linked tasks & nested subtasks returning only unfinished ones."""
+    out: List[Dict[str, Any]] = []
+    for t in task_nodes or []:
+        if not t.get("done"):
+            out.append(t)
+        if t.get("subtasks"):
+            out.extend(_iter_open_tasks_tree(t["subtasks"]))
+    return out
+
+
+async def _node_recipients_map(
+    db: AsyncSession,
+    nodes: List[Dict[str, Any]],
+) -> Dict[int, set]:
+    """Compute {node_id: set(user_id)} for leaf/open nodes: owner + open task assignees, or all active users if unassigned."""
+    if not nodes:
         return {}
-    ids = [o.id for o in objectives]
-    kids = (await db.execute(
-        select(DepartmentObjective.id, DepartmentObjective.parent_id, DepartmentObjective.owner_id)
-        .where(DepartmentObjective.parent_id.in_(ids), DepartmentObjective.is_deleted == False)
-    )).all()
-    owner_of_kid = {kid_id: owner for kid_id, _, owner in kids}
-    parent_of_kid = {kid_id: parent for kid_id, parent, _ in kids}
-    dept_ids = {o.department_id for o in objectives}
-    hods = {d: h for d, h in (await db.execute(select(TargetDepartment.id, TargetDepartment.hod_id).where(TargetDepartment.id.in_(dept_ids)))).all()}
-    link_rows = (await db.execute(
-        select(ObjectiveTask.objective_id, Task.assigned_to_id)
-        .join(Task, Task.id == ObjectiveTask.task_id)
-        .where(ObjectiveTask.objective_id.in_(ids + list(parent_of_kid)), ObjectiveTask.is_deleted == False, Task.is_deleted == False)
-    )).all()
-    out: Dict[int, set] = {o.id: ({o.owner_id} if o.owner_id else set()) for o in objectives}
-    has_unassigned_linked_task: set = set()
-    for kid_id, parent in parent_of_kid.items():
-        if owner_of_kid.get(kid_id):
-            out[parent].add(owner_of_kid.get(kid_id))
-    for oid, assignee in link_rows:
-        if assignee is None:
-            has_unassigned_linked_task.add(oid)
-            if oid in parent_of_kid:
-                has_unassigned_linked_task.add(parent_of_kid[oid])
-        else:
-            out.setdefault(oid, set()).add(assignee)
-            if oid in parent_of_kid:
-                out[parent_of_kid[oid]].add(assignee)
-    # Unassigned objectives/sub-objectives (or those with unassigned tasks) are visible to everyone
-    if any(o.owner_id is None or o.id in has_unassigned_linked_task for o in objectives):
+    out: Dict[int, set] = {}
+    needs_all_active: List[int] = []
+    for n in nodes:
+        if n.get("status") == "done":
+            out[n["id"]] = set()
+            continue
+        owner_id = (n.get("owner") or {}).get("id")
+        open_tasks = _iter_open_tasks_tree(n.get("tasks") or [])
+        uids = {owner_id} if owner_id else set()
+        has_unassigned_task = False
+        for t in open_tasks:
+            aid = (t.get("assignee") or {}).get("id")
+            if aid:
+                uids.add(aid)
+            else:
+                has_unassigned_task = True
+        is_unassigned = (owner_id is None and (not open_tasks or has_unassigned_task)) or has_unassigned_task
+        out[n["id"]] = uids
+        if is_unassigned:
+            needs_all_active.append(n["id"])
+    if needs_all_active:
         all_active_ids = set((await db.execute(
             select(User.id).where(User.is_deleted == False, User.is_active == True)
         )).scalars().all())
-        for o in objectives:
-            if o.owner_id is None or o.id in has_unassigned_linked_task:
-                out[o.id].update(all_active_ids)
-    return {oid: {u for u in users if u} for oid, users in out.items()}
+        for nid in needs_all_active:
+            out[nid].update(all_active_ids)
+    return out
+
+
+async def priority_recipients(db: AsyncSession, objectives: List[DepartmentObjective]) -> Dict[int, set]:
+    """{objective_id: user ids who should see its priority}.
+    When a main objective has sub-objectives, recipients are resolved from its OPEN sub-objectives
+    (and any open direct tasks) so users who finished their sub-objective stop being notified and
+    unassigned checks happen per sub-objective rather than broadcasting the whole parent."""
+    if not objectives:
+        return {}
+    scopes = sorted({(o.department_id, o.fiscal_year, o.quarter_number) for o in objectives})
+    node_by_id: Dict[int, Dict[str, Any]] = {}
+    for did, fy, q in scopes:
+        objs = await objectives_for(db, [did], fy, q)
+        if not objs:
+            continue
+        tree = build_tree(objs, date.today().isoformat(), tasks=await tasks_for(db, [x.id for x in objs]))
+
+        def walk(ns):
+            for n in ns:
+                node_by_id[n["id"]] = n
+                walk(n["children"])
+        walk(tree)
+
+    leaf_nodes: List[Dict[str, Any]] = []
+    for o in objectives:
+        n = node_by_id.get(o.id)
+        if not n or n.get("status") == "done":
+            continue
+        kids = n.get("children") or []
+        if kids:
+            def collect_leaves(children_list):
+                for c in children_list:
+                    if c.get("children"):
+                        collect_leaves(c["children"])
+                    else:
+                        leaf_nodes.append(c)
+            collect_leaves(kids)
+            # Include parent itself if it has open direct tasks
+            if _iter_open_tasks_tree(n.get("tasks") or []):
+                leaf_nodes.append({**n, "children": []})
+        else:
+            leaf_nodes.append(n)
+
+    leaf_recips = await _node_recipients_map(db, leaf_nodes)
+
+    out: Dict[int, set] = {}
+    for o in objectives:
+        n = node_by_id.get(o.id)
+        if not n or n.get("status") == "done":
+            out[o.id] = set()
+            continue
+        kids = n.get("children") or []
+        if kids:
+            uids: set = set()
+            def gather(children_list):
+                for c in children_list:
+                    if c.get("children"):
+                        gather(c["children"])
+                    elif c.get("status") != "done":
+                        uids.update(leaf_recips.get(c["id"], set()))
+            gather(kids)
+            if _iter_open_tasks_tree(n.get("tasks") or []):
+                # Only direct open tasks on parent
+                open_direct = _iter_open_tasks_tree(n.get("tasks") or [])
+                for t in open_direct:
+                    aid = (t.get("assignee") or {}).get("id")
+                    if aid:
+                        uids.add(aid)
+                    else:
+                        uids.update(leaf_recips.get(n["id"], set()))
+            out[o.id] = {u for u in uids if u}
+        else:
+            out[o.id] = {u for u in leaf_recips.get(n["id"], set()) if u}
+    return out
 
 
 async def _set_priority(db: AsyncSession, o: DepartmentObjective, dept: TargetDepartment, new: Optional[str], by: User) -> None:
-    """CEO only (checked by the caller). Setting or raising a priority puts a bell notification on everyone it concerns."""
+    """CEO only (checked by the caller). Setting or raising a priority notifies each concerned user
+    on their open sub-objectives (or directly on the objective when it has no sub-objectives)."""
     old = o.priority
     new = new or None
     if new == old:
@@ -1144,9 +1211,69 @@ async def _set_priority(db: AsyncSession, o: DepartmentObjective, dept: TargetDe
     raised = bool(new) and (old is None or PRIORITY_RANK[new] < PRIORITY_RANK[old])
     if not raised:
         return
-    recipients = (await priority_recipients(db, [o]))[o.id] - {by.id}
-    code = await cos_codes.objective_full_code(db, o, dept)
+
+    objs = await objectives_for(db, [o.department_id], o.fiscal_year, o.quarter_number)
+    # Reflect the new priority in memory before building the tree
+    for item in objs:
+        if item.id == o.id:
+            item.priority = new
+    tree = build_tree(objs, date.today().isoformat(), tasks=await tasks_for(db, [x.id for x in objs]), dept_codes={dept.id: dept_short_code(dept)})
+    node_by_id: Dict[int, Dict[str, Any]] = {}
+    def walk(ns):
+        for n in ns:
+            node_by_id[n["id"]] = n
+            walk(n["children"])
+    walk(tree)
+
     who = by.full_name or by.email
+    n = node_by_id.get(o.id)
+    if not n or n.get("status") == "done":
+        return
+
+    kids = n.get("children") or []
+    if kids:
+        open_leaves: List[Dict[str, Any]] = []
+        def collect_open(children_list):
+            for c in children_list:
+                if c.get("children"):
+                    collect_open(c["children"])
+                elif c.get("status") != "done":
+                    open_leaves.append(c)
+        collect_open(kids)
+        recips_map = await _node_recipients_map(db, open_leaves)
+        notified_pairs = set()
+        for leaf in open_leaves:
+            eff_p = leaf.get("priority") if leaf.get("priority") in PRIORITY_RANK else new
+            for uid in sorted(recips_map.get(leaf["id"], set()) - {by.id}):
+                if (uid, leaf["id"]) in notified_pairs:
+                    continue
+                notified_pairs.add((uid, leaf["id"]))
+                db.add(Notification(
+                    title=f"{eff_p} priority: {leaf['full_code']}",
+                    message=f'{who} marked "{o.title}" as {new} priority — sub-objective: "{leaf["title"]}".',
+                    type=NotificationTypeEnum.priority,
+                    user_id=uid,
+                    link=cos_codes.objective_link(o.department_id, leaf["id"]),
+                ))
+        # Direct open tasks attached directly to parent (if any)
+        open_direct = _iter_open_tasks_tree(n.get("tasks") or [])
+        if open_direct:
+            direct_recips = (await _node_recipients_map(db, [n])).get(n["id"], set()) - {by.id}
+            code = n.get("full_code") or await cos_codes.objective_full_code(db, o, dept)
+            for uid in sorted(direct_recips):
+                if (uid, o.id) in notified_pairs:
+                    continue
+                db.add(Notification(
+                    title=f"{new} priority: {code}",
+                    message=f'{who} marked "{o.title}" as {new} priority.',
+                    type=NotificationTypeEnum.priority,
+                    user_id=uid,
+                    link=cos_codes.objective_link(o.department_id, o.id),
+                ))
+        return
+
+    recipients = (await _node_recipients_map(db, [n])).get(n["id"], set()) - {by.id}
+    code = n.get("full_code") or await cos_codes.objective_full_code(db, o, dept)
     for uid in sorted(recipients):
         db.add(Notification(
             title=f"{new} priority: {code}",
@@ -1235,6 +1362,19 @@ async def update_objective(
             o.status = "done"
         elif o.status == "done" or (o.status == "not_started" and obj_in.progress > 0):
             o.status = "in_progress"
+    if o.status == "done" and ("status" in fields or "progress" in fields):
+        from sqlalchemy import update as sa_update_notif
+        obj_link = cos_codes.objective_link(o.department_id, o.id)
+        await db.execute(
+            sa_update_notif(Notification)
+            .where(
+                Notification.user_id == current_user.id,
+                Notification.type == NotificationTypeEnum.priority,
+                Notification.is_read == False,
+                Notification.link == obj_link,
+            )
+            .values(is_read=True)
+        )
     if "priority" in fields:
         await _set_priority(db, o, dept, obj_in.priority, current_user)
     await db.commit()
@@ -2182,7 +2322,8 @@ async def objectives_board(
     }
     out = []
     for d in depts:
-        visible = can_see(current_user, d)
+        if not can_see(current_user, d):
+            continue
         planner = can_plan(current_user, d)
         tree = build_tree(
             [o for o in objs if o.department_id == d.id],
@@ -2192,14 +2333,10 @@ async def objectives_board(
             can_plan_dept=planner,
             user_id=current_user.id,
         )
-        if not visible:
-            tree = _filter_unassigned_tree(tree)
-            if not tree:
-                continue
         t = targets.get(d.id)
         out.append({
             **dept_payload(d),
-            "message": t.message if (t and visible) else None,
+            "message": t.message if t else None,
             **summarize(tree),
             "objectives_tree": tree,
             "can_plan": planner,

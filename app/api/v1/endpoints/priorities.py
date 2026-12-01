@@ -20,15 +20,16 @@ from sqlalchemy.orm import selectinload
 from app.api import deps
 from app.api.v1.endpoints.department_targets import (
     PRIORITY_RANK,
+    _iter_open_tasks_tree,
     build_tree,
     objectives_for,
-    priority_recipients,
     tasks_for,
     user_brief,
 )
 from app.core.responses import APIResponse, success_response
 from app.models.department_target import (
     DepartmentObjective,
+    ObjectiveTask,
     PrioritySeen,
     TargetDepartment,
     TaskPrioritySeen,
@@ -76,63 +77,142 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
     items = []
 
     if prioritised:
-        if ceo:
-            mine = prioritised
-        else:
-            recipients = await priority_recipients(db, prioritised)
-            mine = [o for o in prioritised if current_user.id in recipients.get(o.id, set())]
+        depts = {d.id: d for d in (await db.execute(
+            select(TargetDepartment).options(selectinload(TargetDepartment.members)).where(TargetDepartment.id.in_({o.department_id for o in prioritised} or {0}))
+        )).scalars().all()}
 
-        if mine:
-            depts = {d.id: d for d in (await db.execute(
-                select(TargetDepartment).options(selectinload(TargetDepartment.members)).where(TargetDepartment.id.in_({o.department_id for o in mine} or {0}))
-            )).scalars().all()}
+        # Build the full objective trees for every quarter/department that has any prioritised objective.
+        # Non-CEO users receive their own OPEN sub-objectives (and unassigned open sub-objectives),
+        # never finished sub-objectives and never parent wrappers whose sub-objectives belong to others.
+        selected_entries: List[Dict[str, Any]] = []
+        selected_ids: set = set()
+        obj_by_id: Dict[int, DepartmentObjective] = {o.id: o for o in prioritised}
 
-            # progress, deadline inheritance, and status come from the same roll-up as the department page
-            nodes: Dict[int, Dict[str, Any]] = {}
-            for did, fy, q in sorted({(o.department_id, o.fiscal_year, o.quarter_number) for o in mine}):
-                objs = await objectives_for(db, [did], fy, q)
-                tree = build_tree(objs, date.today().isoformat(), tasks=await tasks_for(db, [x.id for x in objs]), dept_codes={did: cos_codes.dept_short_code(depts[did])})
+        for did, fy, q in sorted({(o.department_id, o.fiscal_year, o.quarter_number) for o in prioritised}):
+            d = depts.get(did)
+            if not d:
+                continue
+            objs = await objectives_for(db, [did], fy, q)
+            for ob in objs:
+                obj_by_id[ob.id] = ob
+            tree = build_tree(objs, date.today().isoformat(), tasks=await tasks_for(db, [x.id for x in objs]), dept_codes={did: cos_codes.dept_short_code(d)})
 
-                def walk(ns):
+            if ceo:
+                def walk_ceo(ns, parent_node=None):
                     for n in ns:
-                        nodes[n["id"]] = n
-                        walk(n["children"])
-                walk(tree)
+                        if n.get("priority") in PRIORITY_RANK and n.get("status") != "done" and n["id"] not in selected_ids:
+                            selected_ids.add(n["id"])
+                            selected_entries.append({
+                                "node": n,
+                                "dept": d,
+                                "prio": n["priority"],
+                                "parent_node": parent_node,
+                            })
+                        walk_ceo(n.get("children") or [], parent_node=n)
+                walk_ceo(tree)
+            else:
+                def walk_user(ns, inherited_prio=None, parent_node=None):
+                    for n in ns:
+                        own_prio = n.get("priority") if n.get("priority") in PRIORITY_RANK else None
+                        eff_prio = own_prio or inherited_prio
+                        kids = n.get("children") or []
 
+                        if kids:
+                            # Recurse to sub-objectives first: priority work is scoped per sub-objective.
+                            walk_user(kids, inherited_prio=eff_prio, parent_node=n)
+                            # Include parent itself ONLY if it has open direct tasks for this user (or unassigned)
+                            if eff_prio and n.get("status") != "done":
+                                open_direct = _iter_open_tasks_tree(n.get("tasks") or [])
+                                if open_direct:
+                                    assigned_direct = any((t.get("assignee") or {}).get("id") == current_user.id for t in open_direct)
+                                    unassigned_direct = any(not (t.get("assignee") or {}).get("id") for t in open_direct)
+                                    if (assigned_direct or unassigned_direct) and n["id"] not in selected_ids:
+                                        selected_ids.add(n["id"])
+                                        selected_entries.append({
+                                            "node": n,
+                                            "dept": d,
+                                            "prio": eff_prio,
+                                            "parent_node": parent_node,
+                                        })
+                        else:
+                            if eff_prio and n.get("status") != "done" and n["id"] not in selected_ids:
+                                owner_id = (n.get("owner") or {}).get("id")
+                                open_tasks = _iter_open_tasks_tree(n.get("tasks") or [])
+                                assigned_to_me = (owner_id == current_user.id) or any(
+                                    (t.get("assignee") or {}).get("id") == current_user.id for t in open_tasks
+                                )
+                                has_unassigned_task = any(not (t.get("assignee") or {}).get("id") for t in open_tasks)
+                                is_unassigned = (owner_id is None and (not open_tasks or has_unassigned_task)) or has_unassigned_task
+                                if assigned_to_me or is_unassigned:
+                                    selected_ids.add(n["id"])
+                                    selected_entries.append({
+                                        "node": n,
+                                        "dept": d,
+                                        "prio": eff_prio,
+                                        "parent_node": parent_node,
+                                    })
+                walk_user(tree)
+
+        if selected_entries:
             seen = {}
             if not ceo:
                 seen = {r.objective_id: r for r in (await db.execute(
-                    select(PrioritySeen).where(PrioritySeen.user_id == current_user.id, PrioritySeen.objective_id.in_([o.id for o in mine] or [0]))
+                    select(PrioritySeen).where(
+                        PrioritySeen.user_id == current_user.id,
+                        PrioritySeen.objective_id.in_([e["node"]["id"] for e in selected_entries] or [0]),
+                    )
                 )).scalars().all()}
 
-            for o in mine:
-                n = nodes.get(o.id)
-                if not n or n["status"] == "done":
-                    continue
-                d = depts[o.department_id]
-                s = seen.get(o.id)
+            for entry in selected_entries:
+                n = entry["node"]
+                d = entry["dept"]
+                eff_prio = entry["prio"]
+                parent_node = entry["parent_node"]
+                oid = n["id"]
+                o_model = obj_by_id.get(oid)
+                parent_model = obj_by_id.get(parent_node["id"]) if parent_node else None
+                set_at_dt = (o_model.priority_set_at if o_model and o_model.priority_set_at else (parent_model.priority_set_at if parent_model else None))
+
+                s = seen.get(oid)
                 if ceo:
                     popup = False
-                elif s is None or s.priority != o.priority:
+                elif s is None or s.priority != eff_prio:
                     popup = True
                 else:
-                    popup = o.priority == "P1" and (s.seen_on or "") < today.isoformat()
+                    popup = eff_prio == "P1" and (s.seen_on or "") < today.isoformat()
+
                 items.append({
                     "kind": "objective",
-                    "objective_id": o.id,
+                    "objective_id": oid,
                     "task_id": None,
                     "full_code": n["full_code"],
-                    "title": o.title,
-                    "priority": o.priority,
+                    "title": n["title"],
+                    "priority": eff_prio,
+                    "parent_code": parent_node["full_code"] if parent_node else None,
+                    "parent_title": parent_node["title"] if parent_node else None,
                     "department": {"id": d.id, "name": d.name, "short_code": cos_codes.dept_short_code(d)},
-                    "deadline": n.get("deadline") or o.deadline,
+                    "deadline": n.get("deadline") or (o_model.deadline if o_model else None),
                     "progress": n["progress"],
                     "status": n["status"],
-                    "owner": user_brief(o.owner),
-                    "link": cos_codes.objective_link(d.id, o.id),
-                    "set_at": iso_utc(o.priority_set_at),
+                    "owner": n.get("owner") or (user_brief(o_model.owner) if o_model else None),
+                    "link": cos_codes.objective_link(d.id, oid),
+                    "set_at": iso_utc(set_at_dt),
                     "show_popup": popup,
                 })
+
+    if prioritised_tasks:
+        # Exclude tasks whose linked objective/sub-objective has already been finished ("done")
+        done_linked_task_ids = set((await db.execute(
+            select(ObjectiveTask.task_id)
+            .join(DepartmentObjective, DepartmentObjective.id == ObjectiveTask.objective_id)
+            .where(
+                ObjectiveTask.task_id.in_([t.id for t in prioritised_tasks] or [0]),
+                ObjectiveTask.is_deleted == False,
+                DepartmentObjective.is_deleted == False,
+                or_(DepartmentObjective.status == "done", DepartmentObjective.progress >= 100.0),
+            )
+        )).scalars().all())
+        prioritised_tasks = [t for t in prioritised_tasks if t.id not in done_linked_task_ids]
 
     if prioritised_tasks:
         t_seen = {}
@@ -186,18 +266,32 @@ async def mark_seen(body: SeenIn, db: AsyncSession = Depends(deps.get_db), curre
 
     if raw_obj_ids:
         objs = (await db.execute(select(DepartmentObjective).where(
-            DepartmentObjective.id.in_(raw_obj_ids), DepartmentObjective.is_deleted == False, DepartmentObjective.priority.in_(list(PRIORITY_RANK))
+            DepartmentObjective.id.in_(raw_obj_ids), DepartmentObjective.is_deleted == False
         ))).scalars().all()
-        existing = {r.objective_id: r for r in (await db.execute(
-            select(PrioritySeen).where(PrioritySeen.user_id == current_user.id, PrioritySeen.objective_id.in_([o.id for o in objs] or [0]))
-        )).scalars().all()}
+        parent_ids = [o.parent_id for o in objs if o.parent_id]
+        parents_by_id = {}
+        if parent_ids:
+            parents_by_id = {
+                p.id: p for p in (await db.execute(
+                    select(DepartmentObjective).where(DepartmentObjective.id.in_(parent_ids), DepartmentObjective.is_deleted == False)
+                )).scalars().all()
+            }
+        # Support effective priority (own or inherited from prioritized parent objective)
+        prio_objs = []
         for o in objs:
+            eff_p = o.priority if o.priority in PRIORITY_RANK else (parents_by_id[o.parent_id].priority if o.parent_id in parents_by_id and parents_by_id[o.parent_id].priority in PRIORITY_RANK else None)
+            if eff_p:
+                prio_objs.append((o, eff_p))
+        existing = {r.objective_id: r for r in (await db.execute(
+            select(PrioritySeen).where(PrioritySeen.user_id == current_user.id, PrioritySeen.objective_id.in_([o.id for o, _ in prio_objs] or [0]))
+        )).scalars().all()}
+        for o, eff_p in prio_objs:
             row = existing.get(o.id)
             if row:
-                row.priority, row.seen_on = o.priority, today
+                row.priority, row.seen_on = eff_p, today
             else:
-                db.add(PrioritySeen(user_id=current_user.id, objective_id=o.id, priority=o.priority, seen_on=today))
-        marked += len(objs)
+                db.add(PrioritySeen(user_id=current_user.id, objective_id=o.id, priority=eff_p, seen_on=today))
+        marked += len(prio_objs)
 
     if raw_task_ids:
         tasks = (await db.execute(select(Task).where(

@@ -10,6 +10,7 @@ from app.models.user import User
 from app.models.meeting import Meeting, MeetingParticipant
 from app.models.task import Task
 from app.core.responses import APIResponse, success_response, error_response
+from app.services.cos_access import pushed_dates_for_tasks
 from app.services.google_calendar import get_google_auth_url, exchange_code_for_tokens, fetch_calendar_events
 from app.services.outlook_calendar import get_outlook_auth_url, exchange_code_for_tokens as exchange_outlook_tokens, fetch_calendar_events as fetch_outlook_events
 
@@ -222,9 +223,11 @@ async def get_user_schedule(
 
     tasks_result = await db.execute(tasks_query)
     tasks = tasks_result.scalars().all()
+    pushed_map = await pushed_dates_for_tasks(db, tasks)
 
     for t in tasks:
         task_date = t.scheduled_date or t.deadline
+        pinfo = pushed_map.get(t.id) or {}
         schedule.append({
             "id": t.id,
             "source": "nurofin_task",
@@ -238,7 +241,9 @@ async def get_user_schedule(
             "read_only": False,
             "actual_completion_date": t.actual_completion_date,
             "extended_time": t.extended_time,
-            "pushed_to_next_day": getattr(t, "pushed_to_next_day", False)
+            "pushed_to_next_day": getattr(t, "pushed_to_next_day", False),
+            "pushed_from_date": pinfo.get("from"),
+            "pushed_to_date": pinfo.get("to"),
         })
         
     # Fetch Issues for the target user
@@ -710,9 +715,11 @@ async def get_user_schedule(
 
     tasks_result = await db.execute(tasks_query)
     tasks = tasks_result.scalars().all()
+    pushed_map = await pushed_dates_for_tasks(db, tasks)
 
     for t in tasks:
         task_date = t.scheduled_date or t.deadline
+        pinfo = pushed_map.get(t.id) or {}
         schedule.append({
             "id": t.id,
             "source": "nurofin_task",
@@ -726,7 +733,9 @@ async def get_user_schedule(
             "read_only": False,
             "actual_completion_date": t.actual_completion_date,
             "extended_time": t.extended_time,
-            "pushed_to_next_day": getattr(t, "pushed_to_next_day", False)
+            "pushed_to_next_day": getattr(t, "pushed_to_next_day", False),
+            "pushed_from_date": pinfo.get("from"),
+            "pushed_to_date": pinfo.get("to"),
         })
         
     # Fetch Issues for the target user

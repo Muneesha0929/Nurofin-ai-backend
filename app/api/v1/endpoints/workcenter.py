@@ -21,7 +21,7 @@ from app.models.task_transfer import TaskTransfer, TransferStatusEnum
 from app.models.notification import Notification, NotificationTypeEnum
 from app.core.responses import success_response, error_response
 from app.services import cos_codes
-from app.services.cos_access import cos_today, is_ceo, require_task_edit, valid_date
+from app.services.cos_access import cos_today, is_ceo, pushed_dates_for_tasks, require_task_edit, valid_date
 from app.services.cos_timeline import add_entry, clean_date, clean_reason, deadline_stats
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
@@ -158,6 +158,13 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         dl_stats = prebuilt_dl.get(t.id) or {}
     else:
         dl_stats = (await deadline_stats(db, "task", [t.id])).get(t.id) or {}
+    prebuilt_push = cache.get("pushed_dates_lookup")
+    if prebuilt_push is not None:
+        push_info = prebuilt_push.get(t.id) or {}
+    elif getattr(t, "pushed_to_next_day", False):
+        push_info = (await pushed_dates_for_tasks(db, [t])).get(t.id) or {}
+    else:
+        push_info = {}
     current_dl = (t.deadline or "")[:10] or None
 
     return {
@@ -189,6 +196,9 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         "actual_completion_date": valid_date(t.actual_completion_date) or (str(t.actual_completion_date).strip()[:10] if t.actual_completion_date else None),
         "completion_date_history": date_history,
         "extended_time": t.extended_time,
+        "pushed_to_next_day": getattr(t, "pushed_to_next_day", False),
+        "pushed_from_date": push_info.get("from"),
+        "pushed_to_date": push_info.get("to"),
         "scheduled_date": t.scheduled_date,
         "scheduled_start_time": t.scheduled_start_time,
         "scheduled_end_time": t.scheduled_end_time,
@@ -471,6 +481,17 @@ async def read_tasks(
         except Exception:
             cache['date_history_lookup'] = {}
         cache['deadline_stats_lookup'] = await deadline_stats(db, "task", all_ids)
+        all_task_objs = list(tasks)
+        def _collect_sub_objs(nodes, depth=0):
+            if depth >= 5:
+                return
+            for node in nodes or []:
+                for st in getattr(node, "subtasks", None) or []:
+                    if not st.is_deleted:
+                        all_task_objs.append(st)
+                        _collect_sub_objs([st], depth + 1)
+        _collect_sub_objs(tasks)
+        cache['pushed_dates_lookup'] = await pushed_dates_for_tasks(db, all_task_objs)
 
     data = []
     for t in tasks:
@@ -973,9 +994,7 @@ async def update_task(
     if priority is not None:
         if str(priority).strip().upper() in _CEO_PRIORITY_RANK:
             ceo_priority = str(priority).strip().upper()
-        elif str(priority).strip() == "" and ceo_priority is None:
-            ceo_priority = ""
-        else:
+        elif str(priority).strip() != "":
             task.priority = priority
     if ceo_priority is not None:
         if not is_ceo(current_user):
