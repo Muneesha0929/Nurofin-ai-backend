@@ -25,6 +25,8 @@ class TaskBase(BaseModel):
     scheduled_end_time: Optional[str] = None
     extended_time: Optional[float] = None
     pushed_to_next_day: Optional[bool] = False
+    pushed_from_date: Optional[str] = None
+    pushed_to_date: Optional[str] = None
     actual_completion_date: Optional[Union[datetime, str]] = None
     idempotency_key: Optional[str] = None
     created_at: Optional[Union[datetime, str]] = None

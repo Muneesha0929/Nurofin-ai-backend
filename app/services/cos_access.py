@@ -166,3 +166,64 @@ async def require_task_edit(db: AsyncSession, user: User, tasks: List[Task], wha
         if len(tasks) == 1 and not list_ids:
             raise HTTPException(status_code=403, detail=f"Only the assignee, the person who created the task, the department HOD or the Director can {what}.")
         raise HTTPException(status_code=403, detail=f"You can't change task {ids}: only the assignee, the person who created it, the department HOD or the Director can. Nothing was changed.")
+
+
+def record_task_push(
+    db: AsyncSession,
+    task_id: Optional[int],
+    from_date: Optional[str],
+    to_date: Optional[str],
+    user_id: Optional[int] = None,
+) -> None:
+    """Log when a task is pushed from one date to another using existing TaskHistory."""
+    from app.models.task_history import TaskHistory
+
+    f_d = valid_date(from_date)
+    t_d = valid_date(to_date)
+    if not t_d or f_d == t_d:
+        return
+    desc = f"Pushed from {f_d} to {t_d}" if f_d else f"Pushed to {t_d}"
+    db.add(TaskHistory(
+        task_id=task_id,
+        action="pushed_date",
+        description=desc,
+        old_value=f_d,
+        new_value=t_d,
+        performed_by_id=user_id,
+    ))
+
+
+async def pushed_dates_for_tasks(db: AsyncSession, tasks: Iterable[Task]) -> Dict[int, Dict[str, Optional[str]]]:
+    """Return {task_id: {"from": YYYY-MM-DD|None, "to": YYYY-MM-DD|None}} for pushed tasks."""
+    from app.models.task_history import TaskHistory
+
+    pushed = [t for t in tasks if getattr(t, "pushed_to_next_day", False) and getattr(t, "id", None)]
+    if not pushed:
+        return {}
+    tids = [t.id for t in pushed]
+    rows = (await db.execute(
+        select(TaskHistory)
+        .where(
+            TaskHistory.task_id.in_(tids),
+            TaskHistory.action == "pushed_date",
+            TaskHistory.is_deleted == False,
+        )
+        .order_by(TaskHistory.created_at.desc(), TaskHistory.id.desc())
+    )).scalars().all()
+    hist_map: Dict[int, TaskHistory] = {}
+    for h in rows:
+        if h.task_id not in hist_map:
+            hist_map[h.task_id] = h
+
+    out: Dict[int, Dict[str, Optional[str]]] = {}
+    for t in pushed:
+        h = hist_map.get(t.id)
+        to_d = (h.new_value if h and h.new_value else None) or valid_date(t.scheduled_date) or valid_date(t.deadline)
+        from_d = (h.old_value if h and h.old_value else None)
+        if not from_d and to_d:
+            for cand in (valid_date(getattr(t, "original_deadline", None)), valid_date(t.deadline), valid_date(t.start_date)):
+                if cand and cand < to_d:
+                    from_d = cand
+                    break
+        out[t.id] = {"from": valid_date(from_d), "to": valid_date(to_d)}
+    return out
