@@ -6,7 +6,7 @@ from app.services.mentions import extract_mentioned_users
 from app.services.s3 import upload_file_to_s3, get_presigned_url
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, aliased
-from sqlalchemy import func, or_, and_, case, exists, select, update
+from sqlalchemy import func, or_, and_, case, exists, select, update, inspect as sa_inspect
 from typing import Any, Optional, List
 from datetime import datetime, timedelta
 
@@ -74,9 +74,9 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         max_subtask_depth = cache.get('max_subtask_depth')
         # Enforce a recursion depth cap to avoid exponential N+1 on deep hierarchies
         if (max_subtask_depth is None) or (_depth < max_subtask_depth):
-            try:
+            if "subtasks" not in sa_inspect(t).unloaded:
                 st_list = [s for s in t.subtasks if not s.is_deleted]
-            except Exception:
+            else:
                 st_res = await db.execute(select(Task).where(Task.parent_id == t.id, Task.is_deleted == False))
                 st_list = st_res.scalars().all()
                 
@@ -328,6 +328,25 @@ async def _update_parent_task(db: AsyncSession, parent_id: int, user_id: int):
 
 # ─── TASKS ────────────────────────────────────────────────────────────────────
 
+def _collect_loaded_descendants(nodes: List[Task], max_depth: int = 5) -> List[Task]:
+    """Collect non-deleted tasks and already-loaded subtasks up to max_depth without lazy-loading."""
+    collected: List[Task] = []
+    seen: set = set()
+
+    def _walk(items: Any, depth: int) -> None:
+        for node in items or []:
+            if not node or getattr(node, "is_deleted", False) or node.id in seen:
+                continue
+            seen.add(node.id)
+            collected.append(node)
+            if depth >= max_depth or "subtasks" in sa_inspect(node).unloaded:
+                continue
+            _walk(node.subtasks, depth + 1)
+
+    _walk(nodes, 0)
+    return collected
+
+
 @router.get("")
 async def read_tasks(
     *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
@@ -336,7 +355,7 @@ async def read_tasks(
     assignee_id: Optional[int] = None, search: Optional[str] = None,
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=1000),
 ) -> Any:
-    q = select(Task).options(selectinload(Task.subtasks)).where(Task.is_deleted == False, Task.parent_id == None)
+    q = select(Task).options(selectinload(Task.subtasks, recursion_depth=5)).where(Task.is_deleted == False, Task.parent_id == None)
 
     if quarter_id:
         q = q.where(
@@ -438,19 +457,8 @@ async def read_tasks(
             cache['comment_counts'] = {}
 
     # Batch-load completion date change history across parent tasks & loaded subtasks
-    all_ids = list(top_ids)
-    def _collect_sub_ids(nodes, depth=0):
-        if depth >= 5:
-            return
-        for node in nodes or []:
-            try:
-                for st in node.subtasks or []:
-                    if not st.is_deleted:
-                        all_ids.append(st.id)
-                        _collect_sub_ids([st], depth + 1)
-            except Exception:
-                pass
-    _collect_sub_ids(tasks)
+    all_task_objs = _collect_loaded_descendants(tasks, max_depth=5)
+    all_ids = [t.id for t in all_task_objs]
     if all_ids:
         try:
             dh_rows = (await db.execute(
@@ -481,16 +489,6 @@ async def read_tasks(
         except Exception:
             cache['date_history_lookup'] = {}
         cache['deadline_stats_lookup'] = await deadline_stats(db, "task", all_ids)
-        all_task_objs = list(tasks)
-        def _collect_sub_objs(nodes, depth=0):
-            if depth >= 5:
-                return
-            for node in nodes or []:
-                for st in getattr(node, "subtasks", None) or []:
-                    if not st.is_deleted:
-                        all_task_objs.append(st)
-                        _collect_sub_objs([st], depth + 1)
-        _collect_sub_objs(tasks)
         cache['pushed_dates_lookup'] = await pushed_dates_for_tasks(db, all_task_objs)
 
     data = []
