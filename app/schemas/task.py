@@ -28,6 +28,9 @@ class TaskBase(BaseModel):
     pushed_from_date: Optional[str] = None
     pushed_to_date: Optional[str] = None
     actual_completion_date: Optional[Union[datetime, str]] = None
+    verification_status: Optional[str] = None
+    verification_note: Optional[str] = None
+    is_pinned: Optional[bool] = None
     idempotency_key: Optional[str] = None
     created_at: Optional[Union[datetime, str]] = None
 

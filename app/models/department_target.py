@@ -204,3 +204,24 @@ class TaskPrioritySeen(Base):
     task_id = Column(Integer, ForeignKey("task.id"), nullable=False)
     priority = Column(String, nullable=False)
     seen_on = Column(String, nullable=False)  # YYYY-MM-DD
+
+
+class PriorityPin(Base):
+    """Per-user (or CEO-delegated) pinned priority keys on Overview."""
+    __tablename__ = "cos_priority_pin"
+    __table_args__ = (UniqueConstraint("owner_user_id", "item_key", name="uix_cos_priority_pin"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_user_id = Column(Integer, ForeignKey("user.id"), nullable=False, index=True)
+    item_key = Column(String(64), nullable=False)
+    pinned_by_id = Column(Integer, ForeignKey("user.id"), nullable=False)
+
+
+class PinDelegate(Base):
+    """Users allowed by the CEO to pin priorities onto the CEO's Overview."""
+    __tablename__ = "cos_pin_delegate"
+    __table_args__ = (UniqueConstraint("user_id", name="uix_cos_pin_delegate"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("user.id"), nullable=False, index=True)
+    granted_by_id = Column(Integer, ForeignKey("user.id"), nullable=False)
