@@ -35,3 +35,4 @@ from .target_score import TargetScore
 from .department_target import TargetDepartment, CompanyQuarterGoal, DepartmentQuarterTarget, DepartmentObjective, DepartmentObjectiveUpdate, CompanyWidget, MonthlyTarget, ObjectiveTask, TimelineEntry, PrioritySeen, target_department_members
 from .runway import RunwaySettings, ExpenseCategory, Expense, ExpenseMonth, Product, ProductFigure, ProductMonth, ProductClient, ProductReceipt, CapitalEntry, BankCheck
 from .product_feature import ProductFeature, ProductFeatureEvent, ProductFeatureSolution, ProductFeatureSolutionVote, ProductFeatureMeToo, ProductFeatureTask, AppProduct, ProductFeatureProduct, ProductFeatureAttachment, ProductFeatureCost
+from .client_feedback import ClientFeedbackLink, ClientFeedbackSubmission

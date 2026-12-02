@@ -11,6 +11,7 @@ from app.models import User, Department, Role
 from app.models.deleted_user import DeletedUser
 from app.models.issue import Issue, IssueStatusEnum
 from app.models.task import Task, TaskStatusEnum
+from app.models.client_feedback import ClientFeedbackLink, ClientFeedbackSubmission
 from app.core.security import get_password_hash
 
 # Predefined departments and their roles (matching reset_and_seed.py)
