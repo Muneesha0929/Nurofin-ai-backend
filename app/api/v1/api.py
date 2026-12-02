@@ -54,3 +54,5 @@ from app.api.v1.endpoints import priorities
 api_router.include_router(priorities.router, prefix="/priorities", tags=["priorities"])
 from app.api.v1.endpoints import events
 api_router.include_router(events.router, prefix="/events", tags=["events"])
+from app.api.v1.endpoints import feedback
+api_router.include_router(feedback.router, prefix="/feedback", tags=["feedback"])
