@@ -211,6 +211,21 @@ _COLUMNS = [
     ("task", "ceo_priority", "VARCHAR"),
     ("task", "ceo_priority_set_at", "TIMESTAMP"),
     ("task", "ceo_priority_set_by_id", 'INTEGER REFERENCES "user"(id)'),
+    # task verification and pinning (c99d35f27d5e)
+    ("task", "verification_status", "VARCHAR(20)"),
+    ("task", "verified_by_id", 'INTEGER REFERENCES "user"(id)'),
+    ("task", "verified_at", "TIMESTAMP"),
+    ("task", "verification_note", "TEXT"),
+    ("task", "is_pinned", "BOOLEAN DEFAULT false"),
+    ("task", "pinned_by_id", 'INTEGER REFERENCES "user"(id)'),
+    ("task", "pinned_at", "TIMESTAMP"),
+    # priority pins Base columns (in case table was created without them by d1a2b3c4e5f6)
+    ("cos_priority_pin", "created_at", "TIMESTAMP"),
+    ("cos_priority_pin", "updated_at", "TIMESTAMP"),
+    ("cos_priority_pin", "is_deleted", "BOOLEAN DEFAULT false"),
+    ("cos_pin_delegate", "created_at", "TIMESTAMP"),
+    ("cos_pin_delegate", "updated_at", "TIMESTAMP"),
+    ("cos_pin_delegate", "is_deleted", "BOOLEAN DEFAULT false"),
 ]
 
 

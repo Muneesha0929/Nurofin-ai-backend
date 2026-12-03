@@ -19,20 +19,31 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column('task', sa.Column('verification_status', sa.String(length=20), nullable=True))
-    op.add_column('task', sa.Column('verified_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=True))
-    op.add_column('task', sa.Column('verified_at', sa.DateTime(), nullable=True))
-    op.add_column('task', sa.Column('verification_note', sa.Text(), nullable=True))
-    op.add_column('task', sa.Column('is_pinned', sa.Boolean(), nullable=True))
-    op.add_column('task', sa.Column('pinned_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=True))
-    op.add_column('task', sa.Column('pinned_at', sa.DateTime(), nullable=True))
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    if 'task' not in set(insp.get_table_names()):
+        return
+    cols = {c['name'] for c in insp.get_columns('task')}
+    new_cols = [
+        sa.Column('verification_status', sa.String(length=20), nullable=True),
+        sa.Column('verified_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=True),
+        sa.Column('verified_at', sa.DateTime(), nullable=True),
+        sa.Column('verification_note', sa.Text(), nullable=True),
+        sa.Column('is_pinned', sa.Boolean(), server_default=sa.text('false'), nullable=True),
+        sa.Column('pinned_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=True),
+        sa.Column('pinned_at', sa.DateTime(), nullable=True),
+    ]
+    for col in new_cols:
+        if col.name not in cols:
+            op.add_column('task', col)
 
 
 def downgrade() -> None:
-    op.drop_column('task', 'pinned_at')
-    op.drop_column('task', 'pinned_by_id')
-    op.drop_column('task', 'is_pinned')
-    op.drop_column('task', 'verification_note')
-    op.drop_column('task', 'verified_at')
-    op.drop_column('task', 'verified_by_id')
-    op.drop_column('task', 'verification_status')
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    if 'task' not in set(insp.get_table_names()):
+        return
+    cols = {c['name'] for c in insp.get_columns('task')}
+    for name in ('pinned_at', 'pinned_by_id', 'is_pinned', 'verification_note', 'verified_at', 'verified_by_id', 'verification_status'):
+        if name in cols:
+            op.drop_column('task', name)

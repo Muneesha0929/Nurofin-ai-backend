@@ -19,34 +19,50 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        'cos_priority_pin',
-        sa.Column('id', sa.Integer(), nullable=False),
-        sa.Column('owner_user_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
-        sa.Column('item_key', sa.String(length=64), nullable=False),
-        sa.Column('pinned_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
-        sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('owner_user_id', 'item_key', name='uix_cos_priority_pin'),
-    )
-    op.create_index('ix_cos_priority_pin_id', 'cos_priority_pin', ['id'])
-    op.create_index('ix_cos_priority_pin_owner_user_id', 'cos_priority_pin', ['owner_user_id'])
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    tables = set(insp.get_table_names())
 
-    op.create_table(
-        'cos_pin_delegate',
-        sa.Column('id', sa.Integer(), nullable=False),
-        sa.Column('user_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
-        sa.Column('granted_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
-        sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', name='uix_cos_pin_delegate'),
-    )
-    op.create_index('ix_cos_pin_delegate_id', 'cos_pin_delegate', ['id'])
-    op.create_index('ix_cos_pin_delegate_user_id', 'cos_pin_delegate', ['user_id'])
+    if 'cos_priority_pin' not in tables:
+        op.create_table(
+            'cos_priority_pin',
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.Column('owner_user_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
+            sa.Column('item_key', sa.String(length=64), nullable=False),
+            sa.Column('pinned_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
+            sa.Column('created_at', sa.DateTime(), nullable=True),
+            sa.Column('updated_at', sa.DateTime(), nullable=True),
+            sa.Column('is_deleted', sa.Boolean(), server_default=sa.text('false'), nullable=True),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint('owner_user_id', 'item_key', name='uix_cos_priority_pin'),
+        )
+        op.create_index('ix_cos_priority_pin_id', 'cos_priority_pin', ['id'])
+        op.create_index('ix_cos_priority_pin_owner_user_id', 'cos_priority_pin', ['owner_user_id'])
+
+    if 'cos_pin_delegate' not in tables:
+        op.create_table(
+            'cos_pin_delegate',
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.Column('user_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
+            sa.Column('granted_by_id', sa.Integer(), sa.ForeignKey('user.id'), nullable=False),
+            sa.Column('created_at', sa.DateTime(), nullable=True),
+            sa.Column('updated_at', sa.DateTime(), nullable=True),
+            sa.Column('is_deleted', sa.Boolean(), server_default=sa.text('false'), nullable=True),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint('user_id', name='uix_cos_pin_delegate'),
+        )
+        op.create_index('ix_cos_pin_delegate_id', 'cos_pin_delegate', ['id'])
+        op.create_index('ix_cos_pin_delegate_user_id', 'cos_pin_delegate', ['user_id'])
 
 
 def downgrade() -> None:
-    op.drop_index('ix_cos_pin_delegate_user_id', table_name='cos_pin_delegate')
-    op.drop_index('ix_cos_pin_delegate_id', table_name='cos_pin_delegate')
-    op.drop_table('cos_pin_delegate')
-    op.drop_index('ix_cos_priority_pin_owner_user_id', table_name='cos_priority_pin')
-    op.drop_index('ix_cos_priority_pin_id', table_name='cos_priority_pin')
-    op.drop_table('cos_priority_pin')
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if 'cos_pin_delegate' in tables:
+        op.drop_index('ix_cos_pin_delegate_user_id', table_name='cos_pin_delegate')
+        op.drop_index('ix_cos_pin_delegate_id', table_name='cos_pin_delegate')
+        op.drop_table('cos_pin_delegate')
+    if 'cos_priority_pin' in tables:
+        op.drop_index('ix_cos_priority_pin_owner_user_id', table_name='cos_priority_pin')
+        op.drop_index('ix_cos_priority_pin_id', table_name='cos_priority_pin')
+        op.drop_table('cos_priority_pin')
