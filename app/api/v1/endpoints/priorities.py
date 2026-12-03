@@ -10,9 +10,9 @@ The CEO sets a priority with:
 from datetime import date
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -27,9 +27,12 @@ from app.api.v1.endpoints.department_targets import (
     user_brief,
 )
 from app.core.responses import APIResponse, success_response
+from app.services.cos_timeline import deadline_stats
 from app.models.department_target import (
     DepartmentObjective,
     ObjectiveTask,
+    PinDelegate,
+    PriorityPin,
     PrioritySeen,
     TargetDepartment,
     TaskPrioritySeen,
@@ -64,11 +67,10 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
         .where(
             Task.is_deleted == False,
             Task.ceo_priority.in_(list(PRIORITY_RANK)),
-            Task.status != TaskStatusEnum.completed,
         )
     )
     if not ceo:
-        task_stmt = task_stmt.where(or_(Task.assigned_to_id == current_user.id, Task.assigned_to_id == None))
+        task_stmt = task_stmt.where(Task.assigned_to_id == current_user.id)
     prioritised_tasks = list((await db.execute(task_stmt)).scalars().all())
 
     if not prioritised and not prioritised_tasks:
@@ -100,7 +102,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
             if ceo:
                 def walk_ceo(ns, parent_node=None):
                     for n in ns:
-                        if n.get("priority") in PRIORITY_RANK and n.get("status") != "done" and n["id"] not in selected_ids:
+                        if n.get("priority") in PRIORITY_RANK and n["id"] not in selected_ids:
                             selected_ids.add(n["id"])
                             selected_entries.append({
                                 "node": n,
@@ -125,8 +127,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                                 open_direct = _iter_open_tasks_tree(n.get("tasks") or [])
                                 if open_direct:
                                     assigned_direct = any((t.get("assignee") or {}).get("id") == current_user.id for t in open_direct)
-                                    unassigned_direct = any(not (t.get("assignee") or {}).get("id") for t in open_direct)
-                                    if (assigned_direct or unassigned_direct) and n["id"] not in selected_ids:
+                                    if assigned_direct and n["id"] not in selected_ids:
                                         selected_ids.add(n["id"])
                                         selected_entries.append({
                                             "node": n,
@@ -135,15 +136,13 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                                             "parent_node": parent_node,
                                         })
                         else:
-                            if eff_prio and n.get("status") != "done" and n["id"] not in selected_ids:
+                            if eff_prio and n["id"] not in selected_ids:
                                 owner_id = (n.get("owner") or {}).get("id")
                                 open_tasks = _iter_open_tasks_tree(n.get("tasks") or [])
                                 assigned_to_me = (owner_id == current_user.id) or any(
                                     (t.get("assignee") or {}).get("id") == current_user.id for t in open_tasks
                                 )
-                                has_unassigned_task = any(not (t.get("assignee") or {}).get("id") for t in open_tasks)
-                                is_unassigned = (owner_id is None and (not open_tasks or has_unassigned_task)) or has_unassigned_task
-                                if assigned_to_me or is_unassigned:
+                                if assigned_to_me:
                                     selected_ids.add(n["id"])
                                     selected_entries.append({
                                         "node": n,
@@ -163,6 +162,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                     )
                 )).scalars().all()}
 
+            obj_dl_stats = await deadline_stats(db, "objective", [e["node"]["id"] for e in selected_entries])
             for entry in selected_entries:
                 n = entry["node"]
                 d = entry["dept"]
@@ -188,10 +188,13 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                     "full_code": n["full_code"],
                     "title": n["title"],
                     "priority": eff_prio,
+                    "parent_id": parent_node["id"] if parent_node else None,
                     "parent_code": parent_node["full_code"] if parent_node else None,
                     "parent_title": parent_node["title"] if parent_node else None,
                     "department": {"id": d.id, "name": d.name, "short_code": cos_codes.dept_short_code(d)},
                     "deadline": n.get("deadline") or (o_model.deadline if o_model else None),
+                    "original_deadline": (obj_dl_stats.get(oid) or {}).get("original") or n.get("original_deadline"),
+                    "updated_at": iso_utc(o_model.updated_at) if o_model else None,
                     "progress": n["progress"],
                     "status": n["status"],
                     "owner": n.get("owner") or (user_brief(o_model.owner) if o_model else None),
@@ -200,7 +203,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                     "show_popup": popup,
                 })
 
-    if prioritised_tasks:
+    if prioritised_tasks and not ceo:
         # Exclude tasks whose linked objective/sub-objective has already been finished ("done")
         done_linked_task_ids = set((await db.execute(
             select(ObjectiveTask.task_id)
@@ -230,7 +233,12 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
             else:
                 popup = t.ceo_priority == "P1" and (s.seen_on or "") < today.isoformat()
             st = t.status.value if hasattr(t.status, "value") else (t.status or "todo")
-            dept_info = (code_info or {}).get("department") or {"id": 0, "name": "Task Center", "short_code": "TASK"}
+            dept_obj = (code_info or {}).get("department")
+            dept_info = (
+                {"id": dept_obj.id, "name": dept_obj.name, "short_code": cos_codes.dept_short_code(dept_obj)}
+                if dept_obj is not None and not isinstance(dept_obj, dict)
+                else (dept_obj or {"id": 0, "name": "Task Center", "short_code": "TASK"})
+            )
             items.append({
                 "kind": "task",
                 "objective_id": -t.id,
@@ -240,6 +248,16 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 "priority": t.ceo_priority,
                 "department": dept_info,
                 "deadline": (t.deadline or "")[:10] or None,
+                "original_deadline": (t.original_deadline or "")[:10] or None,
+                "actual_completion_date": t.actual_completion_date,
+                "start_date": (t.start_date or "")[:10] or None,
+                "extended_time": t.extended_time,
+                "scheduled_date": t.scheduled_date,
+                "scheduled_start_time": t.scheduled_start_time,
+                "scheduled_end_time": t.scheduled_end_time,
+                "is_pinned": bool(getattr(t, "is_pinned", False)),
+                "created_at": iso_utc(t.created_at),
+                "updated_at": iso_utc(t.updated_at),
                 "progress": float(t.progress or 0.0),
                 "status": st,
                 "owner": user_brief(t.assigned_to),
@@ -313,3 +331,91 @@ async def mark_seen(body: SeenIn, db: AsyncSession = Depends(deps.get_db), curre
     except IntegrityError:  # the same person marked it from two tabs at once: the other write already did the job
         await db.rollback()
     return success_response(data={"marked": marked}, message="Marked as seen")
+
+
+class PinIn(BaseModel):
+    item_key: str = Field(..., min_length=1, max_length=64)
+    pinned: bool = True
+    for_ceo: bool = False
+
+
+class PinDelegateIn(BaseModel):
+    user_id: int
+    allowed: bool = True
+
+
+async def _find_ceo_id(db: AsyncSession) -> int:
+    row = (await db.execute(
+        select(User.id).where(User.is_deleted == False, or_(User.role.ilike("ceo"), User.id == 1)).order_by(User.id)
+    )).first()
+    return int(row[0]) if row else 1
+
+
+@router.get("/pins", response_model=APIResponse)
+async def get_pins(db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user)) -> Any:
+    ceo = is_ceo(current_user)
+    ceo_id = current_user.id if ceo else await _find_ceo_id(db)
+    is_delegate = bool((await db.execute(select(PinDelegate.id).where(PinDelegate.user_id == current_user.id))).first())
+
+    my_pins = [r[0] for r in (await db.execute(
+        select(PriorityPin.item_key).where(PriorityPin.owner_user_id == current_user.id).order_by(PriorityPin.id.desc())
+    )).all()]
+
+    ceo_pins: List[str] = []
+    if ceo:
+        ceo_pins = my_pins
+    elif is_delegate:
+        ceo_pins = [r[0] for r in (await db.execute(
+            select(PriorityPin.item_key).where(PriorityPin.owner_user_id == ceo_id).order_by(PriorityPin.id.desc())
+        )).all()]
+
+    delegates: List[int] = []
+    if ceo:
+        delegates = [int(r[0]) for r in (await db.execute(select(PinDelegate.user_id))).all()]
+
+    return success_response(data={
+        "my_pins": my_pins,
+        "ceo_pins": ceo_pins,
+        "can_pin_for_ceo": ceo or is_delegate,
+        "delegates": delegates,
+    }, message="Pins fetched")
+
+
+@router.post("/pins", response_model=APIResponse)
+async def toggle_pin(body: PinIn, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user)) -> Any:
+    ceo = is_ceo(current_user)
+    if body.for_ceo and not ceo:
+        is_delegate = bool((await db.execute(select(PinDelegate.id).where(PinDelegate.user_id == current_user.id))).first())
+        if not is_delegate:
+            raise HTTPException(status_code=403, detail="Only the CEO or delegated users can pin for the CEO.")
+
+    target_owner_id = (current_user.id if ceo else await _find_ceo_id(db)) if body.for_ceo else current_user.id
+
+    if body.pinned:
+        existing = (await db.execute(
+            select(PriorityPin).where(PriorityPin.owner_user_id == target_owner_id, PriorityPin.item_key == body.item_key)
+        )).scalars().first()
+        if not existing:
+            db.add(PriorityPin(owner_user_id=target_owner_id, item_key=body.item_key, pinned_by_id=current_user.id))
+            await db.commit()
+    else:
+        await db.execute(
+            delete(PriorityPin).where(PriorityPin.owner_user_id == target_owner_id, PriorityPin.item_key == body.item_key)
+        )
+        await db.commit()
+    return success_response(data={"item_key": body.item_key, "pinned": body.pinned, "for_ceo": body.for_ceo}, message="Pin updated")
+
+
+@router.post("/pin-delegates", response_model=APIResponse)
+async def set_pin_delegate(body: PinDelegateIn, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user)) -> Any:
+    if not is_ceo(current_user):
+        raise HTTPException(status_code=403, detail="Only the CEO can manage pinning access.")
+    if body.allowed:
+        existing = (await db.execute(select(PinDelegate).where(PinDelegate.user_id == body.user_id))).scalars().first()
+        if not existing:
+            db.add(PinDelegate(user_id=body.user_id, granted_by_id=current_user.id))
+            await db.commit()
+    else:
+        await db.execute(delete(PinDelegate).where(PinDelegate.user_id == body.user_id))
+        await db.commit()
+    return success_response(data={"user_id": body.user_id, "allowed": body.allowed}, message="Pinning access updated")

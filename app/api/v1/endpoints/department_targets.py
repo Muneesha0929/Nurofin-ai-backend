@@ -220,8 +220,11 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
         kids = [node(k, parent_obj=o) for k in child_objs]
         linked = cos_codes.assign_task_codes(tasks.get(o.id, []), code, dcode)
         parts = [k["progress"] for k in kids] + [100.0 if t["done"] else float(t.get("progress") or 0.0) for t in linked]
-        is_manual = bool(getattr(o, "progress_manual", False)) and not kids
-        if is_manual:
+        explicit_done = (o.status == "done" and bool(getattr(o, "progress_manual", False)))
+        is_manual = explicit_done or (bool(getattr(o, "progress_manual", False)) and not kids)
+        if explicit_done:
+            progress = 100.0
+        elif is_manual:
             progress = leaf_progress(o)
         elif parts:
             progress = round(sum(parts) / len(parts), 1)

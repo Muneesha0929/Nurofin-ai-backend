@@ -41,6 +41,13 @@ class Task(Base):
     extended_time = Column(Float, nullable=True)
     pushed_to_next_day = Column(Boolean, default=False)
     actual_completion_date = Column(String, nullable=True)
+    verification_status = Column(String(20), nullable=True)  # None / 'pending' / 'verified' / 'rejected'
+    verified_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    verification_note = Column(Text, nullable=True)
+    is_pinned = Column(Boolean, default=False)
+    pinned_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
+    pinned_at = Column(DateTime, nullable=True)
     idempotency_key = Column(String, unique=True, index=True, nullable=True)
 
     assigned_to_id = Column(Integer, ForeignKey("user.id"), nullable=True)

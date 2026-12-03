@@ -194,6 +194,8 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         "transfer_date": transfer_date,
         "transfer_to_name": transfer_to_name,
         "actual_completion_date": valid_date(t.actual_completion_date) or (str(t.actual_completion_date).strip()[:10] if t.actual_completion_date else None),
+        "verification_status": getattr(t, "verification_status", None),
+        "is_pinned": bool(getattr(t, "is_pinned", False)),
         "completion_date_history": date_history,
         "extended_time": t.extended_time,
         "pushed_to_next_day": getattr(t, "pushed_to_next_day", False),
@@ -953,6 +955,7 @@ async def update_task(
     reviewer_id: int = None, progress: float = None,
     project_id: int = None, quarter_id: int = None, parent_id: int = None,
     actual_completion_date: str = None, extended_time: float = None,
+    verification_status: str = None, is_pinned: bool = None,
     scheduled_date: str = None, scheduled_start_time: str = None, scheduled_end_time: str = None,
 ) -> Any:
     r = await db.execute(select(Task).options(selectinload(Task.subtasks)).filter(Task.id == task_id, Task.is_deleted == False))
@@ -987,6 +990,10 @@ async def update_task(
     if status is not None:
         old = task.status.value if hasattr(task.status, "value") else task.status
         task.status = status
+        if status in ("completed", "done") and progress is None:
+            task.progress = 100.0
+        elif old in ("completed", "done") and status not in ("completed", "done") and progress is None and (task.progress or 0) >= 100:
+            task.progress = 0.0
         await _add_history(db, task_id, "status_changed", f"Status: {old} → {status}", old_val=old, new_val=status, user_id=current_user.id)
         await _sync_task_status_to_issue(db, task, status)
     if priority is not None:
@@ -1031,6 +1038,16 @@ async def update_task(
         task.scheduled_start_time = scheduled_start_time if scheduled_start_time != "" else None
     if scheduled_end_time is not None:
         task.scheduled_end_time = scheduled_end_time if scheduled_end_time != "" else None
+    if verification_status is not None:
+        task.verification_status = verification_status
+        if verification_status == "verified":
+            task.verified_by_id = current_user.id
+            task.verified_at = datetime.utcnow()
+    if is_pinned is not None:
+        task.is_pinned = is_pinned
+        if is_pinned:
+            task.pinned_by_id = current_user.id
+            task.pinned_at = datetime.utcnow()
     if actual_completion_date is not None:
         old_acd = task.actual_completion_date
         new_acd = (valid_date(actual_completion_date) or actual_completion_date.strip()[:10]) if actual_completion_date != "" else None
@@ -1266,6 +1283,10 @@ async def update_status(
         return error_response(message="Task not found")
     old = task.status.value if hasattr(task.status, "value") else task.status
     task.status = status
+    if status in ("completed", "done"):
+        task.progress = 100.0
+    elif old in ("completed", "done") and status not in ("completed", "done") and (task.progress or 0) >= 100:
+        task.progress = 0.0
     desc = f"Status: {old} → {status}"
     if status == "blocked" and reason:
         desc += f" (Reason: {reason})"
