@@ -139,10 +139,10 @@ class ProductMonth(Base):
 
 
 class ProductReceipt(Base):
-    """Money that actually reached the bank from a product in a month (what clients paid).
+    """What clients paid against a month's money due, typed on the sheet in that month's column.
 
-    Expected money is the bill pay_delay months back; when a client pays less, late or ahead, the
-    CEO types what really came in. The difference is carried as "still owed" (or "paid ahead").
+    amount = what reached the bank; tds = tax the client kept back (we claim it at tax time, so it
+    counts as settled but is not cash). Still to come = due - amount - tds. Either may be blank.
     """
     __tablename__ = "cos_fin_product_receipt"
     __table_args__ = (UniqueConstraint("product_id", "month", name="uix_cos_fin_product_receipt"),)
@@ -150,7 +150,8 @@ class ProductReceipt(Base):
     id = Column(Integer, primary_key=True, index=True)
     product_id = Column(Integer, ForeignKey("cos_fin_product.id"), nullable=False, index=True)
     month = Column(String(7), nullable=False)
-    amount = Column(MONEY, nullable=False)
+    amount = Column(MONEY, nullable=True)
+    tds = Column(MONEY, nullable=True)
     note = Column(String(200), nullable=True)
 
 

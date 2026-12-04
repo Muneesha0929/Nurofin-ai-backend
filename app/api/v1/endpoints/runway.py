@@ -81,7 +81,7 @@ async def get_settings(db: AsyncSession) -> RunwaySettings:
     db.add(row)
     for i, n in enumerate(DEFAULT_CATEGORIES):
         db.add(ExpenseCategory(name=n, sort_order=i))
-    db.add(Product(name="GMDI", tracking="billed", cost_label="Bank charges", amount=0, start_month="2025-12", sort_order=0, pay_delay=1))
+    db.add(Product(name="GMDI", tracking="billed", cost_label="Bank charges", amount=0, start_month="2025-12", sort_order=0, pay_delay=0))
     await db.commit()
     await db.refresh(row)
     return row
@@ -120,7 +120,8 @@ async def load(db: AsyncSession) -> Dict[str, Any]:
         "products": [{
             "id": p.id, "name": p.name, "tracking": p.tracking, "cost_label": p.cost_label, "amount": float(p.amount),
             "start": p.start_month, "end": p.end_month, "pay_delay": int(p.pay_delay or 0),
-            "received": {r.month: float(r.amount) for r in receipts if r.product_id == p.id},
+            "received": {r.month: float(r.amount) for r in receipts if r.product_id == p.id and r.amount is not None},
+            "tds": {r.month: float(r.tds) for r in receipts if r.product_id == p.id and r.tds is not None},
             "clients": sorted([{"id": c.id, "name": c.name, "minimum": float(c.minimum), "fixed": float(c.fixed or 0),
                                 "start": c.start_month, "end": c.end_month} for c in clients if c.product_id == p.id], key=lambda c: (c["start"], c["name"].lower())),
             "figures": sorted([{"id": f.id, "day": f.day, "revenue": float(f.revenue), "cost": num(f.cost), "forecast": num(f.forecast)}
@@ -318,7 +319,7 @@ async def create_product(body: ProductIn, db: AsyncSession = Depends(deps.get_db
     p = Product(name=body.name.strip(), tracking=body.tracking, cost_label=(body.cost_label or "").strip() or None,
                 amount=body.amount if body.tracking == "fixed" else 0, start_month=body.start_month, end_month=body.end_month,
                 sort_order=len(await alive(db, Product)),
-                pay_delay=body.pay_delay if body.pay_delay is not None else (1 if body.tracking == "billed" else 0))
+                pay_delay=body.pay_delay if body.pay_delay is not None else 0)
     db.add(p)
     await db.commit()
     return success_response(data=await everything(db) | {"id": p.id}, message="Product added")
@@ -662,7 +663,8 @@ async def save_cells(body: CellsIn, db: AsyncSession = Depends(deps.get_db), use
 
       e:<id>  an expense line: the figure for that month (past = paid, future = the plan for that month)
       p:<id>  an income line: the month's total (past = final, future = the plan for that month)
-      r:<id>  money actually received from that income line in that month (null = as expected)
+      r:<id>  money received against that month's amount due (null = paid in full, as expected)
+      t:<id>  TDS the client kept back from that month's amount due
       cap     money put in that month (replaces that month's entries with one on the 1st)
     """
     from sqlalchemy.exc import IntegrityError
@@ -688,18 +690,20 @@ async def _apply_cells(db: AsyncSession, body: CellsIn) -> None:
             if int(rid) not in exps:
                 raise HTTPException(status_code=404, detail="That expense line no longer exists. Reload the page.")
             await set_month(db, int(rid), c.month, c.amount)
-        elif kind == "r":
+        elif kind in ("r", "t"):
             p = prods.get(int(rid))
             if not p:
                 raise HTTPException(status_code=404, detail="That income line no longer exists. Reload the page.")
+            field = "amount" if kind == "r" else "tds"
             row = (await db.execute(select(ProductReceipt).filter(ProductReceipt.product_id == p.id, ProductReceipt.month == c.month))).scalars().first()
-            if c.amount is None:
-                if row:
+            if row and row.is_deleted:
+                row.amount, row.tds, row.is_deleted = None, None, False
+            if row:
+                setattr(row, field, c.amount)
+                if row.amount is None and row.tds is None:
                     await db.delete(row)
-            elif row:
-                row.amount, row.is_deleted = c.amount, False
-            else:
-                db.add(ProductReceipt(product_id=p.id, month=c.month, amount=c.amount))
+            elif c.amount is not None:
+                db.add(ProductReceipt(product_id=p.id, month=c.month, **{field: c.amount}))
         elif kind == "p":
             p = prods.get(int(rid))
             if not p:

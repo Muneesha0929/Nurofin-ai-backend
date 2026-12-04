@@ -193,6 +193,8 @@ def _backfill_codes(bind) -> None:
 _ADVISORY_LOCK = 742026112601  # any constant: only one worker runs the sync at a time
 
 _COLUMNS = [
+    # Runway: TDS the client kept back, typed next to what they paid (4 Dec 2026)
+    ("cos_fin_product_receipt", "tds", "NUMERIC(14, 2)"),
     # Muneesha's f8a1c3d5e7b9 (department codes, project link, manual progress)
     ("cos_department", "short_code", "VARCHAR"),
     ("cos_objective", "project_id", "INTEGER REFERENCES project(id)"),
@@ -236,9 +238,18 @@ def ensure_cos_schema(bind) -> None:
     bind.execute(sa.text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADVISORY_LOCK})
     tables = _tables(bind)
     first_time = "cos_objective" in tables and "seq" not in _cols(bind, "cos_objective")
+    # 4 Dec 2026, once (the run that adds the TDS column): the CEO types each income line's figure in
+    # the month the money is DUE (GMDI: last month's usage bill, sent on the 1st). So "paid the month
+    # after" shifted every typed figure a month late and made Received look paid ahead. Switch it off.
+    receipts_first_time = "cos_fin_product_receipt" in tables and "tds" not in _cols(bind, "cos_fin_product_receipt")
     for table, col, ddl in _COLUMNS:
         if table in tables:
             bind.execute(sa.text(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS {col} {ddl}'))
+    if "cos_fin_product_receipt" in tables:
+        # a month can hold only TDS, with what was paid left blank
+        bind.execute(sa.text("ALTER TABLE cos_fin_product_receipt ALTER COLUMN amount DROP NOT NULL"))
+    if receipts_first_time and "cos_fin_product" in tables:
+        bind.execute(sa.text("UPDATE cos_fin_product SET pay_delay = 0 WHERE pay_delay > 0"))
     if "cos_objective" in tables:
         bind.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_cos_objective_project_id ON cos_objective (project_id)"))
     if "task" in tables:

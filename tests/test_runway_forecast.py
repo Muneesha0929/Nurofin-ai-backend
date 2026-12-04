@@ -297,3 +297,33 @@ def test_no_receipts_changes_nothing():
     d = billed_sample(delay=1); d["products"][0]["received"] = {}
     b = rf.build(d, TODAY)
     assert a["expected"] == b["expected"] and a["cash_now"] == b["cash_now"]
+
+
+def test_each_month_reads_down_its_own_column_with_tds():
+    """The CEO's Nov 2026 case: 92,119 due in a month, one client paid 32,457 after cutting TDS.
+    Still to come is that month's own gap (no running total), TDS is settled but is not cash,
+    and what is still to come is expected in the current month."""
+    d = billed_sample(delay=0)
+    g = d["products"][0]
+    g["months"] = {"2026-08": {"revenue": 70000, "cost": 0}, "2026-09": {"revenue": 92119, "cost": 0}}
+    g["received"] = {"2026-08": 70000, "2026-09": 32457}
+    g["tds"] = {"2026-09": 662}
+    s = rf.build(d, TODAY)
+    c = s["products"][0]["cash"]
+    assert c["2026-08"]["pending"] == 0                             # paid in full: nothing left, nothing carried
+    assert round(c["2026-09"]["pending"]) == 92119 - 32457 - 662    # 59,000 still to come, that month only
+    assert c["2026-09"]["cash"] == 32457                            # TDS is not money in the bank
+    assert round(s["products"][0]["owed_now"]) == 59000
+    oct_due = c["2026-10"]["expected"]
+    assert round(c["2026-10"]["cash"]) == round(oct_due + 59000)    # expected this month along with October's
+    assert c["2026-10"]["pending"] is None                          # nothing typed yet for the current month
+
+
+def test_tds_alone_settles_that_part():
+    d = billed_sample(delay=0)
+    g = d["products"][0]
+    g["months"] = {"2026-09": {"revenue": 50000, "cost": 0}}
+    g["received"] = {"2026-09": 49000}
+    g["tds"] = {"2026-09": 1000}
+    p = rf.build(d, TODAY)["products"][0]
+    assert p["cash"]["2026-09"]["pending"] == 0 and p["owed_now"] == 0

@@ -343,39 +343,43 @@ def build(data: Dict[str, Any], today: date) -> Dict[str, Any]:
                 pm["cost"] += b["cost"]; pm["cost_lo"] += b["cost_lo"]
                 if b["cost"]:
                     pm["costs"][p["id"]] = b["cost"]
-        # Money that reaches the bank. Expected: the bill pay_delay months back. Received: what the CEO
-        # typed for a past month (a client may pay less, late, or ahead). The difference is carried:
-        # still owed is expected in the current month; paid ahead comes off the next months.
+        # Money that reaches the bank, month by month, read straight down one column of the sheet:
+        #   due        the bill pay_delay months back (with no delay: that month's own figure)
+        #   received   what the CEO typed as paid against it (blank = paid in full, as expected)
+        #   tds        tax the client kept back; settled (we claim it at tax time) but not cash
+        #   pending    due - received - tds: still to come for THAT month only (minus = paid extra)
+        # Past months' pending is not lost: it is expected in the current month's cash.
         received = p.get("received") or {}
-        owed = 0.0
+        tds_by = p.get("tds") or {}
+        carry = sum(
+            ((bill.get(add_m(m, -delay)) if delay else bill.get(m)) or {}).get("v", 0.0) - received[m] - tds_by.get(m, 0.0)
+            for m in months if m < cur and m in received)
         cash_rows: Dict[str, Dict[str, Any]] = {}
         for m in months:
             due = bill.get(add_m(m, -delay)) if delay else bill.get(m)
             exp_v = due["v"] if due else 0.0
             lo, hi = (due["lo"], due["hi"]) if due else (0.0, 0.0)
+            got = received.get(m)
+            tds = tds_by.get(m, 0.0)
+            pending = exp_v - got - tds if got is not None else None
             if m < cur:
-                got = received.get(m)
-                cash = got if got is not None else exp_v
-                owed += exp_v - cash
+                cash = got if got is not None else max(exp_v - tds, 0.0)
                 lo = hi = cash
-                cash_rows[m] = {"expected": exp_v, "received": got, "cash": cash, "owed_after": owed}
             else:
-                carry = owed
-                cash = max(exp_v + carry, 0.0)
-                used = cash - exp_v                         # how much of the carry this month absorbs
-                owed = carry - used
-                lo, hi = max(lo + used, 0.0), max(hi + used, 0.0)
-                got = received.get(m)
-                if got is not None and got > cash:          # already received more this month than expected
-                    owed -= got - cash
-                    cash = lo = hi = got
-                cash_rows[m] = {"expected": exp_v, "received": got, "cash": cash, "owed_after": owed}
+                extra = carry if m == cur else 0.0
+                cash = max(exp_v - tds + extra, 0.0)
+                if got is not None and got > cash:          # already received more than expected
+                    cash = got
+                shift = cash - exp_v
+                lo, hi = max(lo + shift, 0.0), max(hi + shift, 0.0)
+                if got is not None and got >= cash:
+                    lo = hi = cash
+            cash_rows[m] = {"expected": exp_v, "received": got, "tds": tds_by.get(m), "pending": pending, "cash": cash}
             if cash or lo or hi:
                 pm = p_by_month[m]
                 pm["rev"] += cash; pm["lo"] += lo; pm["hi"] += hi
         out["cash"] = cash_rows
-        last_closed = add_m(cur, -1)
-        out["owed_now"] = (cash_rows.get(last_closed) or {}).get("owed_after", 0.0)
+        out["owed_now"] = carry
         out["grid"] = {m: {"v": b["v"], "cost": b["cost"], "how": how.get(m, "forecast")} for m, b in bill.items()}
         out["future_split"] = {"committed": sum(min(bill[m].get("committed", bill[m]["v"] if how.get(m) in ("typed", "rule") else 0.0), bill[m]["v"])
                                                 for m in fut[:6] if m in bill),

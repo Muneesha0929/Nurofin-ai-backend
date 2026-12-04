@@ -84,7 +84,7 @@ class SettingsIn(BaseModel):
 # ----------------------------------------------------------------- the spreadsheet
 
 class CellIn(BaseModel):
-    row: str = Field(..., pattern=r"^(e:\d+|p:\d+|r:\d+|cap)$")   # e:<expense>, p:<product bill>, r:<product received>, cap
+    row: str = Field(..., pattern=r"^(e:\d+|p:\d+|r:\d+|t:\d+|cap)$")   # e:<expense>, p:<product bill>, r:<received>, t:<TDS kept back>, cap
     month: str = Field(..., pattern=MONTH)
     amount: Optional[float] = Field(None, ge=0, le=1e12)       # null clears the cell (back to the rule / forecast)
 
