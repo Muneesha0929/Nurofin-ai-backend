@@ -331,15 +331,18 @@ def get_alternative_times(busy_blocks: list, req_date_str: str, req_duration_min
         if len(suggestions) >= 3:
             break
             
-        current_time = datetime.combine(check_date, datetime.min.time()).replace(hour=start_hour, minute=0)
-        end_of_day = datetime.combine(check_date, datetime.min.time()).replace(hour=end_hour, minute=0)
+        current_time = datetime.combine(check_date, datetime.min.time()) + timedelta(hours=start_hour)
+        end_of_day = datetime.combine(check_date, datetime.min.time()) + timedelta(hours=end_hour)
         
         day_blocks = []
         for b in busy_blocks:
             if "start_time" in b and "end_time" in b:
                 try:
                     b_start = datetime.combine(check_date, datetime.strptime(b["start_time"], "%H:%M").time())
-                    b_end = datetime.combine(check_date, datetime.strptime(b["end_time"], "%H:%M").time())
+                    if b["end_time"] in ("00:00", "24:00"):
+                        b_end = datetime.combine(check_date, datetime.min.time()) + timedelta(days=1)
+                    else:
+                        b_end = datetime.combine(check_date, datetime.strptime(b["end_time"], "%H:%M").time())
                     day_blocks.append((b_start, b_end))
                 except: pass
             elif "start" in b and "end" in b:

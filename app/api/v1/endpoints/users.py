@@ -546,11 +546,13 @@ async def check_availability(
     conflicting_google = []
     busy_blocks_google = []
     try:
-        from datetime import datetime
+        from datetime import datetime, timedelta
         import pytz
+        from app.core.scheduling import parse_time
         
-        req_start_dt = datetime.strptime(start_time, "%H:%M").time()
-        req_end_dt = datetime.strptime(end_time, "%H:%M").time()
+        req_start_dt = parse_time(req_s)
+        req_end_dt = parse_time(req_e)
+        req_end_is_midnight = req_e in ("00:00", "24:00")
         
         target_user_res = await db.execute(select(User).filter(User.id == user_id))
         target_user = target_user_res.scalars().first()
@@ -600,8 +602,12 @@ async def check_availability(
                             b_s = b_s_local.time()
                             b_e = b_e_local.time()
                             
-                            # Standard overlap
-                            if req_start_dt < b_e and req_end_dt > b_s:
+                            # Standard overlap (handle end-of-day midnight cleanly)
+                            b_s_min = b_s.hour * 60 + b_s.minute
+                            b_e_min = (24 * 60) if (b_e.hour == 0 and b_e.minute == 0) else (b_e.hour * 60 + b_e.minute)
+                            r_s_min = req_start_dt.hour * 60 + req_start_dt.minute
+                            r_e_min = (24 * 60) if req_end_is_midnight else (req_end_dt.hour * 60 + req_end_dt.minute)
+                            if r_s_min < b_e_min and r_e_min > b_s_min:
                                 conflicting_google.append(item)
                                 conflicts.append({
                                     "type": "google_event",
@@ -628,37 +634,40 @@ async def check_availability(
         reasons.append("busy with Google Calendar event")
         
     status_color = "red" if is_busy else "green"
+    all_busy_blocks = []
+    for m, ms, me in day_user_meetings:
+        all_busy_blocks.append({"type": "meeting", "title": m.title, "start_time": ms, "end_time": me})
+    for t, ts, te in day_user_tasks:
+        all_busy_blocks.append({"type": "task", "title": t.title, "start_time": ts, "end_time": te})
+    for bbg in busy_blocks_google:
+        try:
+            all_busy_blocks.append({"type": "google_event", "title": "Google Calendar", "start_time": bbg["start"][:5], "end_time": bbg["end"][:5]})
+        except Exception:
+            pass
+    all_busy_blocks.sort(key=lambda b: b["start_time"])
+
     alternative_times = []
     if is_busy:
         try:
-            from datetime import datetime
+            from datetime import datetime, timedelta
             from app.api.v1.endpoints.meetings import get_alternative_times
 
             req_start_dt = datetime.strptime(req_s, "%H:%M")
-            req_end_dt = datetime.strptime(req_e, "%H:%M")
+            req_end_dt = (
+                datetime.combine(req_start_dt.date(), datetime.min.time()) + timedelta(days=1)
+                if req_e in ("00:00", "24:00")
+                else datetime.strptime(req_e, "%H:%M")
+            )
             duration_mins = int((req_end_dt - req_start_dt).total_seconds() / 60)
             if duration_mins <= 0:
                 duration_mins = 60
 
-            busy_blocks = []
-            for _, ms, me in day_user_meetings:
-                busy_blocks.append({"start_time": ms, "end_time": me})
-            for _, ts, te in day_user_tasks:
-                busy_blocks.append({"start_time": ts, "end_time": te})
+            busy_blocks = [{"start_time": b["start_time"], "end_time": b["end_time"]} for b in all_busy_blocks]
 
-            for bbg in busy_blocks_google:
-                try:
-                    s_str = bbg['start'][:5]
-                    e_str = bbg['end'][:5]
-                    busy_blocks.append({"start_time": s_str, "end_time": e_str})
-                except Exception:
-                    pass
-
-            # Suggest slots at/after the requested end time first (e.g. 11:00 after a 10:00-11:00 meeting),
-            # then fall back to earlier slots on the same day or next day.
-            later_start_h = min(max(9, req_end_dt.hour), 20)
-            later_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=later_start_h, end_hour=21)
-            earlier_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=9, end_hour=21)
+            # Suggest slots at/after the requested end time first, then earlier slots on the same day or next day (09:00-00:00).
+            later_start_h = min(max(9, req_end_dt.hour if req_e not in ("00:00", "24:00") else 23), 23)
+            later_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=later_start_h, end_hour=24)
+            earlier_alts = get_alternative_times(busy_blocks, day_str, duration_mins, start_hour=9, end_hour=24)
             seen_slots = set()
             merged = []
             for alt in [*later_alts, *earlier_alts]:
@@ -672,7 +681,14 @@ async def check_availability(
             pass
 
     return success_response(
-        data={"is_busy": is_busy, "reasons": reasons, "conflicts": conflicts, "status_color": status_color, "alternative_times": alternative_times},
+        data={
+            "is_busy": is_busy,
+            "reasons": reasons,
+            "conflicts": conflicts,
+            "busy_blocks": all_busy_blocks,
+            "status_color": status_color,
+            "alternative_times": alternative_times,
+        },
         message="Availability checked successfully"
     )
 

@@ -48,6 +48,9 @@ class Task(Base):
     is_pinned = Column(Boolean, default=False)
     pinned_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
     pinned_at = Column(DateTime, nullable=True)
+    ceo_warned = Column(Boolean, default=False)
+    ceo_warned_at = Column(DateTime, nullable=True)
+    ceo_warned_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
     idempotency_key = Column(String, unique=True, index=True, nullable=True)
 
     assigned_to_id = Column(Integer, ForeignKey("user.id"), nullable=True)

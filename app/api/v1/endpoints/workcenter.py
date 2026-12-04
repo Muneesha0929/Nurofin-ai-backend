@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from app.api import deps
 from app.models.user import User
 from app.models.task import Task, TaskStatusEnum, TaskPriorityEnum
+from app.models.department_target import TargetDepartment, TimelineEntry
 from app.models.issue import Issue, IssueStatusEnum
 from app.models.quarter import Quarter
 from app.models.project import Project
@@ -21,7 +22,15 @@ from app.models.task_transfer import TaskTransfer, TransferStatusEnum
 from app.models.notification import Notification, NotificationTypeEnum
 from app.core.responses import success_response, error_response
 from app.services import cos_codes
-from app.services.cos_access import cos_today, is_ceo, pushed_dates_for_tasks, require_task_edit, valid_date
+from app.services.cos_access import (
+    cos_today,
+    is_ceo,
+    is_director,
+    linked_department_ids,
+    pushed_dates_for_tasks,
+    require_task_edit,
+    valid_date,
+)
 from app.services.cos_timeline import add_entry, clean_date, clean_reason, deadline_stats
 from app.core.scheduling import find_next_free_slot
 from app.core.live_events import publish_live_event
@@ -167,6 +176,24 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         push_info = {}
     current_dl = (t.deadline or "")[:10] or None
 
+    prebuilt_fu = cache.get("followup_lookup")
+    if prebuilt_fu is not None:
+        last_followup_at = prebuilt_fu.get(t.id)
+    else:
+        max_c = (await db.execute(
+            select(func.max(TaskComment.created_at)).where(TaskComment.task_id == t.id, TaskComment.is_deleted == False)
+        )).scalar()
+        max_tl = (await db.execute(
+            select(func.max(TimelineEntry.created_at)).where(
+                TimelineEntry.entity == "task",
+                TimelineEntry.entity_id == t.id,
+                TimelineEntry.kind == "update",
+                TimelineEntry.is_deleted == False,
+            )
+        )).scalar()
+        latest_fu = max((dt for dt in (max_c, max_tl) if dt is not None), default=None)
+        last_followup_at = _iso_utc(latest_fu)
+
     return {
         "id": t.id, "title": t.title, "description": t.description,
         "status": t.status.value if hasattr(t.status, 'value') else (t.status or "todo"),
@@ -191,11 +218,18 @@ async def _serialize_task(db: AsyncSession, t: Task, load_subtasks: bool = True,
         "quarter_id": t.quarter_id,
         "meeting_id": t.meeting_id, "subtasks": subtasks,
         "created_at": _iso_utc(t.created_at),
+        "updated_at": _iso_utc(t.updated_at),
+        "last_followup_at": last_followup_at,
         "transfer_date": transfer_date,
         "transfer_to_name": transfer_to_name,
         "actual_completion_date": valid_date(t.actual_completion_date) or (str(t.actual_completion_date).strip()[:10] if t.actual_completion_date else None),
         "verification_status": getattr(t, "verification_status", None),
+        "verification_note": getattr(t, "verification_note", None),
+        "verified_by_id": getattr(t, "verified_by_id", None),
+        "verified_at": _iso_utc(getattr(t, "verified_at", None)),
         "is_pinned": bool(getattr(t, "is_pinned", False)),
+        "ceo_warned": bool(getattr(t, "ceo_warned", False)),
+        "ceo_warned_at": _iso_utc(getattr(t, "ceo_warned_at", None)),
         "completion_date_history": date_history,
         "extended_time": t.extended_time,
         "pushed_to_next_day": getattr(t, "pushed_to_next_day", False),
@@ -368,7 +402,7 @@ async def read_tasks(
             )
         )
     if project_id:
-        q = q.where(Task.project_id == project_id)
+        q = q.where(or_(Task.project_id == project_id, Task.subtasks.any(and_(Task.project_id == project_id, Task.is_deleted == False))))
     if status:
         q = q.where(Task.status == status)
     if priority:
@@ -385,14 +419,26 @@ async def read_tasks(
         )
         q = q.where(or_(Task.assigned_to_id == assignee_id, subtask_exists))
     if search:
-        q = q.where(or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%")))
+        q = q.where(
+            or_(
+                Task.title.ilike(f"%{search}%"),
+                Task.description.ilike(f"%{search}%"),
+                Task.subtasks.any(and_(Task.is_deleted == False, or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%")))),
+            )
+        )
 
     count_q = select(func.count()).select_from(Task).where(Task.is_deleted == False, Task.parent_id == None)
 
     if quarter_id:
-        count_q = count_q.where(or_(Task.quarter_id == quarter_id, Task.quarter_id == None))
+        count_q = count_q.where(
+            or_(
+                Task.quarter_id == quarter_id,
+                Task.quarter_id == None,
+                Task.subtasks.any(and_(Task.quarter_id == quarter_id, Task.is_deleted == False)),
+            )
+        )
     if project_id:
-        count_q = count_q.where(Task.project_id == project_id)
+        count_q = count_q.where(or_(Task.project_id == project_id, Task.subtasks.any(and_(Task.project_id == project_id, Task.is_deleted == False))))
     if status:
         count_q = count_q.where(Task.status == status)
     if priority:
@@ -409,9 +455,26 @@ async def read_tasks(
         )
         count_q = count_q.where(or_(Task.assigned_to_id == assignee_id, subtask_exists))
     if search:
-        count_q = count_q.where(or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%")))
+        count_q = count_q.where(
+            or_(
+                Task.title.ilike(f"%{search}%"),
+                Task.description.ilike(f"%{search}%"),
+                Task.subtasks.any(and_(Task.is_deleted == False, or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%")))),
+            )
+        )
     total = (await db.execute(count_q)).scalar() or 0
-    result = await db.execute(q.order_by(Task.created_at.desc()).offset((page - 1) * page_size).limit(page_size))
+    sub_latest = aliased(Task)
+    latest_sub_sq = (
+        select(func.max(sub_latest.created_at))
+        .where(sub_latest.parent_id == Task.id, sub_latest.is_deleted == False)
+        .correlate(Task)
+        .scalar_subquery()
+    )
+    result = await db.execute(
+        q.order_by(func.coalesce(latest_sub_sq, Task.created_at).desc(), Task.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
     tasks = result.scalars().all()
     cache = {'users': {}, 'projects': {}, 'max_subtask_depth': 5}
 
@@ -492,6 +555,30 @@ async def read_tasks(
             cache['date_history_lookup'] = {}
         cache['deadline_stats_lookup'] = await deadline_stats(db, "task", all_ids)
         cache['pushed_dates_lookup'] = await pushed_dates_for_tasks(db, all_task_objs)
+        fu_map: dict = {}
+        try:
+            for tid_val, max_dt in (await db.execute(
+                select(TaskComment.task_id, func.max(TaskComment.created_at))
+                .where(TaskComment.task_id.in_(all_ids), TaskComment.is_deleted == False)
+                .group_by(TaskComment.task_id)
+            )).all():
+                if max_dt:
+                    fu_map[tid_val] = max_dt
+            for tid_val, max_dt in (await db.execute(
+                select(TimelineEntry.entity_id, func.max(TimelineEntry.created_at))
+                .where(
+                    TimelineEntry.entity == "task",
+                    TimelineEntry.entity_id.in_(all_ids),
+                    TimelineEntry.kind == "update",
+                    TimelineEntry.is_deleted == False,
+                )
+                .group_by(TimelineEntry.entity_id)
+            )).all():
+                if max_dt and (tid_val not in fu_map or max_dt > fu_map[tid_val]):
+                    fu_map[tid_val] = max_dt
+        except Exception:
+            pass
+        cache['followup_lookup'] = {tid: _iso_utc(dt) for tid, dt in fu_map.items()}
 
     data = []
     for t in tasks:
@@ -945,6 +1032,43 @@ async def extend_deadline(
     return success_response(data=await _serialize_task(db, task), message="Deadline changed")
 
 
+async def _can_verify_task(db: AsyncSession, user: User, task: Task) -> bool:
+    if is_ceo(user) or is_director(user):
+        return True
+    dept_map = await linked_department_ids(db, [task.id])
+    dept_ids = dept_map.get(task.id, set())
+    if not dept_ids:
+        return False
+    rows = (await db.execute(
+        select(TargetDepartment.id).where(
+            TargetDepartment.id.in_(dept_ids),
+            TargetDepartment.hod_id == user.id,
+            TargetDepartment.is_deleted == False,
+        )
+    )).all()
+    return len(rows) > 0
+
+
+async def _log_subtask_completion_to_parent(db: AsyncSession, subtask: Task, actor: User) -> None:
+    if not subtask.parent_id:
+        return
+    assignee = await _get_user(db, subtask.assigned_to_id)
+    who = (assignee.full_name if assignee else None) or actor.full_name or "Teammate"
+    slot = (
+        f" ({subtask.scheduled_start_time}–{subtask.scheduled_end_time})"
+        if subtask.scheduled_start_time and subtask.scheduled_end_time
+        else ""
+    )
+    await _add_history(
+        db,
+        subtask.parent_id,
+        "subtask_completed",
+        f"Subtask '{subtask.title}' completed by {who}{slot}",
+        new_val=str(subtask.id),
+        user_id=actor.id,
+    )
+
+
 @router.put("/{task_id}")
 async def update_task(
     *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
@@ -955,7 +1079,8 @@ async def update_task(
     reviewer_id: int = None, progress: float = None,
     project_id: int = None, quarter_id: int = None, parent_id: int = None,
     actual_completion_date: str = None, extended_time: float = None,
-    verification_status: str = None, is_pinned: bool = None,
+    verification_status: str = None, verification_note: Optional[str] = None,
+    is_pinned: bool = None, ceo_warned: Optional[bool] = None,
     scheduled_date: str = None, scheduled_start_time: str = None, scheduled_end_time: str = None,
 ) -> Any:
     r = await db.execute(select(Task).options(selectinload(Task.subtasks)).filter(Task.id == task_id, Task.is_deleted == False))
@@ -990,10 +1115,22 @@ async def update_task(
     if status is not None:
         old = task.status.value if hasattr(task.status, "value") else task.status
         task.status = status
-        if status in ("completed", "done") and progress is None:
-            task.progress = 100.0
-        elif old in ("completed", "done") and status not in ("completed", "done") and progress is None and (task.progress or 0) >= 100:
-            task.progress = 0.0
+        if status in ("completed", "done"):
+            if progress is None:
+                task.progress = 100.0
+            if verification_status is None:
+                task.verification_status = "pending"
+                task.verification_note = None
+                task.verified_by_id = None
+                task.verified_at = None
+            await _log_subtask_completion_to_parent(db, task, current_user)
+        elif old in ("completed", "done") and status not in ("completed", "done"):
+            if progress is None and (task.progress or 0) >= 100:
+                task.progress = 0.0
+            if verification_status is None and getattr(task, "verification_status", None) in ("pending", "verified"):
+                task.verification_status = None
+                task.verified_by_id = None
+                task.verified_at = None
         await _add_history(db, task_id, "status_changed", f"Status: {old} → {status}", old_val=old, new_val=status, user_id=current_user.id)
         await _sync_task_status_to_issue(db, task, status)
     if priority is not None:
@@ -1002,8 +1139,9 @@ async def update_task(
         elif str(priority).strip() != "":
             task.priority = priority
     if ceo_priority is not None:
-        if not is_ceo(current_user):
-            raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+        is_owner_assignee = (task.assigned_to_id == current_user.id) or (task.assigned_by_id == current_user.id)
+        if not (is_owner_assignee or await _can_verify_task(db, current_user, task)):
+            raise HTTPException(status_code=403, detail="Only the CEO, department HOD, or task assignee can set priorities.")
         old_cp = task.ceo_priority
         new_cp = _clean_ceo_priority(ceo_priority)
         if new_cp != old_cp:
@@ -1039,10 +1177,61 @@ async def update_task(
     if scheduled_end_time is not None:
         task.scheduled_end_time = scheduled_end_time if scheduled_end_time != "" else None
     if verification_status is not None:
-        task.verification_status = verification_status
-        if verification_status == "verified":
+        v_stat = verification_status.strip().lower()
+        if v_stat in ("verified", "rejected") and not await _can_verify_task(db, current_user, task):
+            raise HTTPException(status_code=403, detail="Only the CEO or department HOD can verify or request redo.")
+        who = current_user.full_name or current_user.email or "Reviewer"
+        if v_stat == "rejected":
+            note = (verification_note or "").strip()
+            if not note:
+                raise HTTPException(status_code=400, detail="Please provide a short reason explaining what needs to be redone.")
+            task.verification_status = "rejected"
+            task.verification_note = note
             task.verified_by_id = current_user.id
             task.verified_at = datetime.utcnow()
+            task.status = TaskStatusEnum.in_progress
+            if (task.progress or 0) >= 100:
+                task.progress = 50.0
+            task.actual_completion_date = None
+            await _add_history(db, task_id, "verification_rejected", f"Redo requested by {who}: {note}", user_id=current_user.id)
+            db.add(TaskComment(
+                task_id=task.id,
+                user_id=current_user.id,
+                content=f"[Redo requested] {note}",
+                attachments=json.dumps({"files": [], "is_followup_completed": False}),
+                created_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
+            ))
+            if task.assigned_to_id and task.assigned_to_id != current_user.id:
+                db.add(Notification(
+                    title=f"Redo requested: {task.title}",
+                    message=f"{who} requested changes: {note[:180]}",
+                    type=NotificationTypeEnum.project_update,
+                    user_id=task.assigned_to_id,
+                    link=f"/workcenter?task={task.id}&tab=updates",
+                ))
+        else:
+            task.verification_status = v_stat or None
+            if verification_note is not None:
+                task.verification_note = verification_note.strip() or None
+            if v_stat == "verified":
+                task.verified_by_id = current_user.id
+                task.verified_at = datetime.utcnow()
+                await _add_history(db, task_id, "verified", f"Task verified as completed by {who}", user_id=current_user.id)
+    if ceo_warned is not None:
+        if not is_ceo(current_user):
+            raise HTTPException(status_code=403, detail="Only the CEO can warn on tasks.")
+        task.ceo_warned = bool(ceo_warned)
+        task.ceo_warned_at = datetime.utcnow() if ceo_warned else None
+        task.ceo_warned_by_id = current_user.id if ceo_warned else None
+        if ceo_warned and task.assigned_to_id and task.assigned_to_id != current_user.id:
+            db.add(Notification(
+                title=f"CEO Warning: {task.title}",
+                message="The CEO flagged this task for immediate scheduling/completion.",
+                type=NotificationTypeEnum.priority,
+                user_id=task.assigned_to_id,
+                link=f"/workcenter?task={task.id}",
+            ))
     if is_pinned is not None:
         task.is_pinned = is_pinned
         if is_pinned:
@@ -1139,7 +1328,7 @@ async def update_task(
     if progress is not None:
         task.progress = progress
 
-    needs_progress_recalc = any(x is not None for x in (status, progress, project_id, parent_id))
+    needs_progress_recalc = any(x is not None for x in (status, progress, project_id, parent_id)) or (verification_status == "rejected")
     is_schedule_only = (
         not needs_progress_recalc
         and all(
@@ -1157,6 +1346,10 @@ async def update_task(
                 quarter_id,
                 actual_completion_date,
                 extended_time,
+                verification_status,
+                verification_note,
+                is_pinned,
+                ceo_warned,
             )
         )
     )
@@ -1231,6 +1424,118 @@ async def delete_task(
     return success_response(message="Task deleted")
 
 
+class BulkWarnIn(BaseModel):
+    task_ids: List[int] = []
+    objective_ids: List[int] = []
+    warned: bool = True
+
+
+@router.post("/bulk/warn")
+async def bulk_warn_tasks(
+    *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
+    body: BulkWarnIn,
+) -> Any:
+    """CEO-only: mark or clear ceo_warned on a batch of tasks and/or objectives (e.g. Select All unscheduled)."""
+    if not is_ceo(current_user):
+        raise HTTPException(status_code=403, detail="Only the CEO can issue task warnings.")
+    from app.models.department_target import DepartmentObjective
+
+    t_ids = [int(i) for i in dict.fromkeys(body.task_ids or []) if i]
+    o_ids = [int(i) for i in dict.fromkeys(body.objective_ids or []) if i]
+    if not t_ids and not o_ids:
+        return success_response(data={"updated": 0}, message="No items selected")
+
+    now_utc = datetime.utcnow()
+    updated_count = 0
+    tasks = []
+    if t_ids:
+        tasks = (await db.execute(select(Task).filter(Task.id.in_(t_ids), Task.is_deleted == False))).scalars().all()
+        for t in tasks:
+            t.ceo_warned = bool(body.warned)
+            t.ceo_warned_at = now_utc if body.warned else None
+            t.ceo_warned_by_id = current_user.id if body.warned else None
+            updated_count += 1
+            if body.warned and t.assigned_to_id and t.assigned_to_id != current_user.id:
+                db.add(Notification(
+                    title=f"CEO Warning: {t.title}",
+                    message="The CEO flagged this task for immediate scheduling/completion.",
+                    type=NotificationTypeEnum.priority,
+                    user_id=t.assigned_to_id,
+                    link=f"/workcenter?task={t.id}",
+                ))
+
+    objs = []
+    if o_ids:
+        objs = (await db.execute(select(DepartmentObjective).filter(DepartmentObjective.id.in_(o_ids), DepartmentObjective.is_deleted == False))).scalars().all()
+        for o in objs:
+            o.ceo_warned = bool(body.warned)
+            o.ceo_warned_at = now_utc if body.warned else None
+            o.ceo_warned_by_id = current_user.id if body.warned else None
+            updated_count += 1
+            if body.warned and o.owner_id and o.owner_id != current_user.id:
+                db.add(Notification(
+                    title=f"CEO Warning: {o.title}",
+                    message="The CEO flagged this unscheduled objective for immediate scheduling/action.",
+                    type=NotificationTypeEnum.priority,
+                    user_id=o.owner_id,
+                    link=cos_codes.objective_link(o.department_id, o.id),
+                ))
+
+    await db.commit()
+    await publish_live_event("task_warned", {
+        "task_ids": [t.id for t in tasks],
+        "objective_ids": [o.id for o in objs],
+        "warned": body.warned,
+        "actor_id": current_user.id,
+    })
+    return success_response(data={"updated": updated_count, "warned": body.warned}, message="Warnings updated")
+
+
+@router.get("/warned/mine")
+async def get_my_warned_tasks(
+    *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Active open tasks and objectives flagged with a CEO warning for the logged-in user."""
+    from app.models.department_target import DepartmentObjective
+
+    rows = (await db.execute(
+        select(Task)
+        .filter(
+            Task.is_deleted == False,
+            Task.ceo_warned == True,
+            Task.assigned_to_id == current_user.id,
+            Task.status != TaskStatusEnum.completed,
+        )
+        .order_by(Task.ceo_warned_at.desc(), Task.id.desc())
+    )).scalars().all()
+    cache = {"users": {}, "projects": {}, "visited": set()}
+    data = [await _serialize_task(db, t, load_subtasks=False, cache=cache) for t in rows]
+
+    obj_rows = (await db.execute(
+        select(DepartmentObjective)
+        .filter(
+            DepartmentObjective.is_deleted == False,
+            DepartmentObjective.ceo_warned == True,
+            DepartmentObjective.owner_id == current_user.id,
+            DepartmentObjective.status != "done",
+        )
+        .order_by(DepartmentObjective.ceo_warned_at.desc(), DepartmentObjective.id.desc())
+    )).scalars().all()
+    for o in obj_rows:
+        data.append({
+            "id": -o.id,
+            "objective_id": o.id,
+            "kind": "objective",
+            "title": o.title,
+            "deadline": o.deadline,
+            "scheduled_start_time": None,
+            "scheduled_end_time": None,
+            "link": cos_codes.objective_link(o.department_id, o.id),
+            "ceo_warned": True,
+        })
+    return success_response(data=data, message="Warned tasks fetched")
+
+
 @router.get("/{task_id}")
 async def get_task(
     *, db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user), task_id: int,
@@ -1285,8 +1590,18 @@ async def update_status(
     task.status = status
     if status in ("completed", "done"):
         task.progress = 100.0
-    elif old in ("completed", "done") and status not in ("completed", "done") and (task.progress or 0) >= 100:
-        task.progress = 0.0
+        task.verification_status = "pending"
+        task.verification_note = None
+        task.verified_by_id = None
+        task.verified_at = None
+        await _log_subtask_completion_to_parent(db, task, current_user)
+    elif old in ("completed", "done") and status not in ("completed", "done"):
+        if (task.progress or 0) >= 100:
+            task.progress = 0.0
+        if getattr(task, "verification_status", None) in ("pending", "verified"):
+            task.verification_status = None
+            task.verified_by_id = None
+            task.verified_at = None
     desc = f"Status: {old} → {status}"
     if status == "blocked" and reason:
         desc += f" (Reason: {reason})"

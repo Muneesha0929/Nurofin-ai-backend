@@ -31,6 +31,8 @@ class TaskBase(BaseModel):
     verification_status: Optional[str] = None
     verification_note: Optional[str] = None
     is_pinned: Optional[bool] = None
+    ceo_warned: Optional[bool] = None
+    ceo_warned_at: Optional[Union[datetime, str]] = None
     idempotency_key: Optional[str] = None
     created_at: Optional[Union[datetime, str]] = None
 

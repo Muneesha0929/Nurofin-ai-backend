@@ -247,6 +247,8 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
                 or is_task_assignee
             )
         )
+        upd_list = updates.get(o.id, [])
+        last_followup_at = max((u["created_at"] for u in upd_list if u.get("created_at")), default=None)
         return {
             "id": o.id,
             "parent_id": o.parent_id,
@@ -265,6 +267,10 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
             "deadline_changes": getattr(o, "_deadline_changes", 0),
             "priority": o.priority,
             "priority_set_at": iso_utc(o.priority_set_at),
+            "ceo_warned": bool(getattr(o, "ceo_warned", False)),
+            "created_at": _iso_utc(o.created_at),
+            "updated_at": _iso_utc(o.updated_at),
+            "last_followup_at": last_followup_at,
             # a parent's status follows its children; a leaf keeps what its owner set
             "status": "done" if done else ("in_progress" if rolled and progress > 0 else ("not_started" if rolled else (o.status or "not_started"))),
             "progress": progress,
@@ -273,8 +279,8 @@ def build_tree(objs: List[DepartmentObjective], today: str, root_ids: Optional[L
             "can_update_progress": can_update_pct,
             "overdue": bool(eff_deadline and eff_deadline < today and not done),
             "tasks": linked,
-            "updates": updates.get(o.id, []),
-            "update_count": len(updates.get(o.id, [])),
+            "updates": upd_list,
+            "update_count": len(upd_list),
             "children": kids,
         }
 
@@ -545,6 +551,12 @@ async def tasks_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, Lis
         dl = (t.deadline or "")[:10] or None
         followups = comments_by_task.get(t.id, [])
         pending_followups = sum(1 for f in followups if not f.get("is_followup_completed"))
+        followup_dates = [f.get("created_at") for f in followups if f.get("created_at")]
+        for f in followups:
+            for rep in (f.get("replies") or []):
+                if rep.get("created_at"):
+                    followup_dates.append(rep.get("created_at"))
+        last_followup_at = max(followup_dates) if followup_dates else None
         sub_nodes = []
         for child in children_by_parent.get(t.id, []):
             node_c = serialize_task_node(child, visited)
@@ -567,6 +579,15 @@ async def tasks_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, Lis
             "scheduled_date": (t.scheduled_date or "")[:10] or dl,
             "scheduled_start_time": t.scheduled_start_time,
             "scheduled_end_time": t.scheduled_end_time,
+            "actual_completion_date": getattr(t, "actual_completion_date", None),
+            "extended_time": getattr(t, "extended_time", None),
+            "verification_status": getattr(t, "verification_status", None),
+            "verification_note": getattr(t, "verification_note", None),
+            "is_pinned": bool(getattr(t, "is_pinned", False)),
+            "ceo_warned": bool(getattr(t, "ceo_warned", False)),
+            "created_at": _iso_utc(t.created_at),
+            "updated_at": _iso_utc(t.updated_at),
+            "last_followup_at": last_followup_at,
             "progress": float(t.progress or 0.0),
             "overdue": bool(dl and dl < today and not done),
             "project_id": t.project_id,
@@ -1316,13 +1337,16 @@ async def update_objective(
         )).first()
         is_task_assignee = bool(assigned_link)
     fields = obj_in.model_fields_set
-    if "priority" in fields and not is_ceo(current_user):
-        raise HTTPException(status_code=403, detail="Only the CEO can set priorities.")
+    is_dept_hod = dept.hod_id == current_user.id
     can_progress = owner or is_task_assignee
+    if "priority" in fields and not (is_ceo(current_user) or owner or is_dept_hod or planner or is_task_assignee):
+        raise HTTPException(status_code=403, detail="Only the CEO, department HOD, or assigned owner/member can set priorities.")
     if not planner:
-        allowed_fields = {"status", "progress"} if not owner else {"status", "progress", "project_id"}
+        allowed_fields = {"status", "progress", "priority"} if can_progress else set()
+        if owner:
+            allowed_fields = {"status", "progress", "project_id", "owner_id", "priority"}
         if not can_progress or not (fields <= allowed_fields):
-            raise HTTPException(status_code=403, detail="You can only update progress on objectives or targets assigned to you.")
+            raise HTTPException(status_code=403, detail="You can only update progress, priority, or reassign targets assigned to you.")
 
     if "title" in fields and obj_in.title is not None:
         o.title = obj_in.title.strip()
