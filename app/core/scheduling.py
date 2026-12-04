@@ -7,23 +7,34 @@ from sqlalchemy.orm import selectinload
 
 
 def parse_time(time_str: str) -> datetime.time:
-    """Parses a time string in HH:MM format."""
-    return datetime.strptime(time_str, "%H:%M").time()
+    """Parses a time string in HH:MM format (normalizes 24:00 to 00:00)."""
+    norm = "00:00" if time_str == "24:00" else time_str
+    return datetime.strptime(norm, "%H:%M").time()
+
+
+def _to_minutes(time_str: str, is_end: bool = False) -> int:
+    if time_str == "24:00":
+        return 24 * 60
+    t = parse_time(time_str)
+    mins = t.hour * 60 + t.minute
+    if is_end and mins == 0:
+        return 24 * 60
+    return mins
 
 
 def is_overlapping(start1: str, end1: str, start2: str, end2: str) -> bool:
     """
     Checks if two time intervals overlap.
     Standard exclusive-end condition: start1 < end2 AND end1 > start2.
-    Assumes all inputs are "HH:MM" strings.
+    Handles 00:00 / 24:00 end-of-day cleanly.
     """
     if not start1 or not end1 or not start2 or not end2:
         return False
 
-    s1 = parse_time(start1)
-    e1 = parse_time(end1)
-    s2 = parse_time(start2)
-    e2 = parse_time(end2)
+    s1 = _to_minutes(start1, is_end=False)
+    e1 = _to_minutes(end1, is_end=True)
+    s2 = _to_minutes(start2, is_end=False)
+    e2 = _to_minutes(end2, is_end=True)
 
     return s1 < e2 and e1 > s2
 
@@ -52,6 +63,9 @@ STANDARD_ONE_HOUR_SLOTS: Tuple[Tuple[str, str], ...] = (
     ("18:00", "19:00"),
     ("19:00", "20:00"),
     ("20:00", "21:00"),
+    ("21:00", "22:00"),
+    ("22:00", "23:00"),
+    ("23:00", "00:00"),
 )
 
 
@@ -63,7 +77,7 @@ def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
         hhmm = s[:5]
         try:
             parse_time(hhmm)
-            return hhmm
+            return "00:00" if hhmm == "24:00" else hhmm
         except ValueError:
             return None
     return None
@@ -71,7 +85,9 @@ def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
 
 def _add_one_hour(start_hhmm: str) -> str:
     h, m = map(int, start_hhmm.split(":"))
-    return f"{min(h + 1, 23):02d}:{m:02d}"
+    if h >= 23:
+        return f"00:{m:02d}"
+    return f"{h + 1:02d}:{m:02d}"
 
 
 async def find_next_free_slot(

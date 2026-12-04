@@ -96,6 +96,9 @@ class DepartmentObjective(Base):
     priority = Column(String, nullable=True)
     priority_set_at = Column(DateTime, nullable=True)
     priority_set_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
+    ceo_warned = Column(Boolean, default=False)
+    ceo_warned_at = Column(DateTime, nullable=True)
+    ceo_warned_by_id = Column(Integer, ForeignKey("user.id"), nullable=True)
 
     owner = relationship("User", foreign_keys=[owner_id])
     project = relationship("Project", foreign_keys=[project_id])

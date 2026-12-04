@@ -12,7 +12,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -30,14 +30,17 @@ from app.core.responses import APIResponse, success_response
 from app.services.cos_timeline import deadline_stats
 from app.models.department_target import (
     DepartmentObjective,
+    DepartmentObjectiveUpdate,
     ObjectiveTask,
     PinDelegate,
     PriorityPin,
     PrioritySeen,
     TargetDepartment,
     TaskPrioritySeen,
+    TimelineEntry,
 )
 from app.models.task import Task, TaskStatusEnum
+from app.models.task_comment import TaskComment
 from app.models.user import User
 from app.services import cos_codes
 from app.services.cos_access import cos_today, is_ceo, iso_utc
@@ -54,6 +57,17 @@ class SeenIn(BaseModel):
 async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: User = Depends(deps.get_current_user)) -> Any:
     today = cos_today()
     ceo = is_ceo(current_user)
+    is_delegate = bool((await db.execute(select(PinDelegate.id).where(PinDelegate.user_id == current_user.id))).first())
+    see_all = ceo or is_delegate
+
+    ceo_id = current_user.id if ceo else await _find_ceo_id(db)
+    ceo_pin_keys = set(r[0] for r in (await db.execute(
+        select(PriorityPin.item_key).where(PriorityPin.owner_user_id == ceo_id)
+    )).all())
+    my_pin_keys = ceo_pin_keys if ceo else set(r[0] for r in (await db.execute(
+        select(PriorityPin.item_key).where(PriorityPin.owner_user_id == current_user.id)
+    )).all())
+
     prioritised = list((await db.execute(
         select(DepartmentObjective)
         .options(selectinload(DepartmentObjective.owner))
@@ -69,7 +83,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
             Task.ceo_priority.in_(list(PRIORITY_RANK)),
         )
     )
-    if not ceo:
+    if not see_all:
         task_stmt = task_stmt.where(Task.assigned_to_id == current_user.id)
     prioritised_tasks = list((await db.execute(task_stmt)).scalars().all())
 
@@ -83,9 +97,8 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
             select(TargetDepartment).options(selectinload(TargetDepartment.members)).where(TargetDepartment.id.in_({o.department_id for o in prioritised} or {0}))
         )).scalars().all()}
 
-        # Build the full objective trees for every quarter/department that has any prioritised objective.
-        # Non-CEO users receive their own OPEN sub-objectives (and unassigned open sub-objectives),
-        # never finished sub-objectives and never parent wrappers whose sub-objectives belong to others.
+        # Build full objective trees; CEO & pin-delegates see all priority objectives,
+        # while regular users only receive objectives/sub-objectives explicitly assigned to them.
         selected_entries: List[Dict[str, Any]] = []
         selected_ids: set = set()
         obj_by_id: Dict[int, DepartmentObjective] = {o.id: o for o in prioritised}
@@ -99,7 +112,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 obj_by_id[ob.id] = ob
             tree = build_tree(objs, date.today().isoformat(), tasks=await tasks_for(db, [x.id for x in objs]), dept_codes={did: cos_codes.dept_short_code(d)})
 
-            if ceo:
+            if see_all:
                 def walk_ceo(ns, parent_node=None):
                     for n in ns:
                         if n.get("priority") in PRIORITY_RANK and n["id"] not in selected_ids:
@@ -118,51 +131,63 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                         own_prio = n.get("priority") if n.get("priority") in PRIORITY_RANK else None
                         eff_prio = own_prio or inherited_prio
                         kids = n.get("children") or []
+                        owner_id = (n.get("owner") or {}).get("id")
 
                         if kids:
-                            # Recurse to sub-objectives first: priority work is scoped per sub-objective.
                             walk_user(kids, inherited_prio=eff_prio, parent_node=n)
-                            # Include parent itself ONLY if it has open direct tasks for this user (or unassigned)
-                            if eff_prio and n.get("status") != "done":
-                                open_direct = _iter_open_tasks_tree(n.get("tasks") or [])
-                                if open_direct:
-                                    assigned_direct = any((t.get("assignee") or {}).get("id") == current_user.id for t in open_direct)
-                                    if assigned_direct and n["id"] not in selected_ids:
-                                        selected_ids.add(n["id"])
-                                        selected_entries.append({
-                                            "node": n,
-                                            "dept": d,
-                                            "prio": eff_prio,
-                                            "parent_node": parent_node,
-                                        })
+                            if eff_prio and n.get("status") != "done" and owner_id == current_user.id and n["id"] not in selected_ids:
+                                selected_ids.add(n["id"])
+                                selected_entries.append({
+                                    "node": n,
+                                    "dept": d,
+                                    "prio": eff_prio,
+                                    "parent_node": parent_node,
+                                })
                         else:
-                            if eff_prio and n["id"] not in selected_ids:
-                                owner_id = (n.get("owner") or {}).get("id")
-                                open_tasks = _iter_open_tasks_tree(n.get("tasks") or [])
-                                assigned_to_me = (owner_id == current_user.id) or any(
-                                    (t.get("assignee") or {}).get("id") == current_user.id for t in open_tasks
-                                )
-                                if assigned_to_me:
-                                    selected_ids.add(n["id"])
-                                    selected_entries.append({
-                                        "node": n,
-                                        "dept": d,
-                                        "prio": eff_prio,
-                                        "parent_node": parent_node,
-                                    })
+                            if eff_prio and owner_id == current_user.id and n["id"] not in selected_ids:
+                                selected_ids.add(n["id"])
+                                selected_entries.append({
+                                    "node": n,
+                                    "dept": d,
+                                    "prio": eff_prio,
+                                    "parent_node": parent_node,
+                                })
                 walk_user(tree)
 
         if selected_entries:
+            entry_obj_ids = [e["node"]["id"] for e in selected_entries]
             seen = {}
             if not ceo:
                 seen = {r.objective_id: r for r in (await db.execute(
                     select(PrioritySeen).where(
                         PrioritySeen.user_id == current_user.id,
-                        PrioritySeen.objective_id.in_([e["node"]["id"] for e in selected_entries] or [0]),
+                        PrioritySeen.objective_id.in_(entry_obj_ids or [0]),
                     )
                 )).scalars().all()}
 
-            obj_dl_stats = await deadline_stats(db, "objective", [e["node"]["id"] for e in selected_entries])
+            obj_followup_max: Dict[int, Any] = {}
+            if entry_obj_ids:
+                for oid_val, max_dt in (await db.execute(
+                    select(DepartmentObjectiveUpdate.objective_id, func.max(DepartmentObjectiveUpdate.created_at))
+                    .where(DepartmentObjectiveUpdate.objective_id.in_(entry_obj_ids), DepartmentObjectiveUpdate.is_deleted == False)
+                    .group_by(DepartmentObjectiveUpdate.objective_id)
+                )).all():
+                    if max_dt:
+                        obj_followup_max[oid_val] = max_dt
+                for oid_val, max_dt in (await db.execute(
+                    select(TimelineEntry.entity_id, func.max(TimelineEntry.created_at))
+                    .where(
+                        TimelineEntry.entity == "objective",
+                        TimelineEntry.entity_id.in_(entry_obj_ids),
+                        TimelineEntry.kind == "update",
+                        TimelineEntry.is_deleted == False,
+                    )
+                    .group_by(TimelineEntry.entity_id)
+                )).all():
+                    if max_dt and (oid_val not in obj_followup_max or max_dt > obj_followup_max[oid_val]):
+                        obj_followup_max[oid_val] = max_dt
+
+            obj_dl_stats = await deadline_stats(db, "objective", entry_obj_ids)
             for entry in selected_entries:
                 n = entry["node"]
                 d = entry["dept"]
@@ -174,13 +199,16 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 set_at_dt = (o_model.priority_set_at if o_model and o_model.priority_set_at else (parent_model.priority_set_at if parent_model else None))
 
                 s = seen.get(oid)
-                if ceo:
+                owner_id = (n.get("owner") or {}).get("id")
+                is_mine = (owner_id == current_user.id)
+                if ceo or (is_delegate and not is_mine):
                     popup = False
                 elif s is None or s.priority != eff_prio:
                     popup = True
                 else:
                     popup = eff_prio == "P1" and (s.seen_on or "") < today.isoformat()
 
+                pin_key = f"obj-{oid}"
                 items.append({
                     "kind": "objective",
                     "objective_id": oid,
@@ -194,7 +222,12 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                     "department": {"id": d.id, "name": d.name, "short_code": cos_codes.dept_short_code(d)},
                     "deadline": n.get("deadline") or (o_model.deadline if o_model else None),
                     "original_deadline": (obj_dl_stats.get(oid) or {}).get("original") or n.get("original_deadline"),
+                    "created_at": iso_utc(o_model.created_at) if o_model else None,
                     "updated_at": iso_utc(o_model.updated_at) if o_model else None,
+                    "last_followup_at": iso_utc(obj_followup_max.get(oid)),
+                    "is_pinned": (pin_key in ceo_pin_keys) or (pin_key in my_pin_keys),
+                    "is_ceo_pinned": pin_key in ceo_pin_keys,
+                    "ceo_warned": bool(getattr(o_model, "ceo_warned", False)) if o_model else False,
                     "progress": n["progress"],
                     "status": n["status"],
                     "owner": n.get("owner") or (user_brief(o_model.owner) if o_model else None),
@@ -203,7 +236,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                     "show_popup": popup,
                 })
 
-    if prioritised_tasks and not ceo:
+    if prioritised_tasks and not see_all:
         # Exclude tasks whose linked objective/sub-objective has already been finished ("done")
         done_linked_task_ids = set((await db.execute(
             select(ObjectiveTask.task_id)
@@ -218,15 +251,40 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
         prioritised_tasks = [t for t in prioritised_tasks if t.id not in done_linked_task_ids]
 
     if prioritised_tasks:
+        pt_ids = [t.id for t in prioritised_tasks]
         t_seen = {}
         if not ceo:
             t_seen = {r.task_id: r for r in (await db.execute(
-                select(TaskPrioritySeen).where(TaskPrioritySeen.user_id == current_user.id, TaskPrioritySeen.task_id.in_([t.id for t in prioritised_tasks] or [0]))
+                select(TaskPrioritySeen).where(TaskPrioritySeen.user_id == current_user.id, TaskPrioritySeen.task_id.in_(pt_ids or [0]))
             )).scalars().all()}
+
+        task_followup_max: Dict[int, Any] = {}
+        if pt_ids:
+            for tid_val, max_dt in (await db.execute(
+                select(TaskComment.task_id, func.max(TaskComment.created_at))
+                .where(TaskComment.task_id.in_(pt_ids), TaskComment.is_deleted == False)
+                .group_by(TaskComment.task_id)
+            )).all():
+                if max_dt:
+                    task_followup_max[tid_val] = max_dt
+            for tid_val, max_dt in (await db.execute(
+                select(TimelineEntry.entity_id, func.max(TimelineEntry.created_at))
+                .where(
+                    TimelineEntry.entity == "task",
+                    TimelineEntry.entity_id.in_(pt_ids),
+                    TimelineEntry.kind == "update",
+                    TimelineEntry.is_deleted == False,
+                )
+                .group_by(TimelineEntry.entity_id)
+            )).all():
+                if max_dt and (tid_val not in task_followup_max or max_dt > task_followup_max[tid_val]):
+                    task_followup_max[tid_val] = max_dt
+
         for t in prioritised_tasks:
             code_info = await cos_codes.task_code_info(db, t.id)
             s = t_seen.get(t.id)
-            if ceo:
+            is_mine_t = (t.assigned_to_id == current_user.id)
+            if ceo or (is_delegate and not is_mine_t):
                 popup = False
             elif s is None or s.priority != t.ceo_priority:
                 popup = True
@@ -239,6 +297,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 if dept_obj is not None and not isinstance(dept_obj, dict)
                 else (dept_obj or {"id": 0, "name": "Task Center", "short_code": "TASK"})
             )
+            pin_key = f"task-{t.id}"
             items.append({
                 "kind": "task",
                 "objective_id": -t.id,
@@ -255,9 +314,11 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 "scheduled_date": t.scheduled_date,
                 "scheduled_start_time": t.scheduled_start_time,
                 "scheduled_end_time": t.scheduled_end_time,
-                "is_pinned": bool(getattr(t, "is_pinned", False)),
+                "is_pinned": bool(getattr(t, "is_pinned", False)) or (pin_key in ceo_pin_keys) or (pin_key in my_pin_keys),
+                "is_ceo_pinned": pin_key in ceo_pin_keys,
                 "created_at": iso_utc(t.created_at),
                 "updated_at": iso_utc(t.updated_at),
+                "last_followup_at": iso_utc(task_followup_max.get(t.id)),
                 "progress": float(t.progress or 0.0),
                 "status": st,
                 "owner": user_brief(t.assigned_to),
