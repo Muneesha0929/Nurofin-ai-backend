@@ -90,25 +90,29 @@ def _add_one_hour(start_hhmm: str) -> str:
     return f"{h + 1:02d}:{m:02d}"
 
 
-async def find_next_free_slot(
+async def _collect_occupied_slots(
     db: AsyncSession,
-    user_id: Optional[int],
-    target_date: Optional[str],
+    user_id: int,
+    day_str: str,
     exclude_task_id: Optional[int] = None,
-) -> Tuple[str, str]:
-    """
-    Find the first non-overlapping 1-hour slot (09:00..21:00) on target_date
-    for user_id, skipping both active scheduled tasks and non-cancelled meetings.
-    """
-    if not user_id or not target_date:
-        return ("10:00", "11:00")
-
-    day_str = str(target_date)[:10]
+) -> list[Tuple[str, str]]:
     from sqlalchemy import and_
     from app.models.task import Task, TaskStatusEnum
     from app.models.meeting import Meeting, MeetingStatusEnum
+    from app.models.issue import Issue, IssueAssignmentStatusEnum, IssueStatusEnum
+    from app.models.user import User
+    from app.services.cos_access import cos_today
 
     occupied: list[Tuple[str, str]] = []
+    is_today = day_str == cos_today().isoformat()
+
+    date_match = [
+        Task.scheduled_date == day_str,
+        Task.scheduled_date.like(f"{day_str}%"),
+        and_(Task.scheduled_date.is_(None), Task.deadline.like(f"{day_str}%")),
+    ]
+    if is_today:
+        date_match.append(and_(Task.scheduled_date.is_(None), Task.deadline.is_(None)))
 
     task_q = select(Task).filter(
         Task.is_deleted == False,
@@ -117,11 +121,7 @@ async def find_next_free_slot(
             and_(Task.assigned_to_id.is_(None), Task.assigned_by_id == user_id),
         ),
         Task.status != TaskStatusEnum.completed,
-        or_(
-            Task.scheduled_date == day_str,
-            Task.scheduled_date.like(f"{day_str}%"),
-            and_(Task.scheduled_date.is_(None), Task.deadline.like(f"{day_str}%")),
-        ),
+        or_(*date_match),
     )
     if exclude_task_id:
         task_q = task_q.filter(Task.id != exclude_task_id)
@@ -159,8 +159,118 @@ async def find_next_free_slot(
         if st and et:
             occupied.append((st, et))
 
+    issue_rows = (
+        await db.execute(
+            select(Issue).filter(
+                Issue.is_deleted == False,
+                Issue.assigned_user_id == user_id,
+                Issue.assignment_status == IssueAssignmentStatusEnum.accepted,
+                Issue.status.notin_([IssueStatusEnum.resolved, IssueStatusEnum.closed]),
+                or_(
+                    Issue.scheduled_date == day_str,
+                    and_(Issue.scheduled_date.is_(None), Issue.deadline.like(f"{day_str}%")),
+                ),
+            )
+        )
+    ).scalars().all()
+    for iss in issue_rows:
+        st = _normalize_hhmm(getattr(iss, "scheduled_start_time", None))
+        et = _normalize_hhmm(getattr(iss, "scheduled_end_time", None))
+        if st and not et:
+            et = _add_one_hour(st)
+        if st and et:
+            occupied.append((st, et))
+
+    try:
+        user_row = (await db.execute(select(User).filter(User.id == user_id))).scalars().first()
+        if user_row and user_row.google_access_token and user_row.google_refresh_token:
+            import asyncio
+            import pytz
+            from app.services.google_calendar import fetch_calendar_events
+            time_min = datetime.fromisoformat(day_str + "T00:00:00+00:00")
+            time_max = datetime.fromisoformat(day_str + "T23:59:59+00:00")
+            tz_kolkata = pytz.timezone("Asia/Kolkata")
+            g_items = await asyncio.wait_for(
+                asyncio.to_thread(fetch_calendar_events, user_row, time_min, time_max),
+                timeout=3.0,
+            )
+            for item in g_items:
+                if item.get("transparency") == "transparent":
+                    continue
+                st_dt = (item.get("start") or {}).get("dateTime")
+                et_dt = (item.get("end") or {}).get("dateTime")
+                if st_dt and et_dt:
+                    bs = datetime.fromisoformat(st_dt.replace("Z", "+00:00")).astimezone(tz_kolkata)
+                    be = datetime.fromisoformat(et_dt.replace("Z", "+00:00")).astimezone(tz_kolkata)
+                    if bs.strftime("%Y-%m-%d") == day_str:
+                        occupied.append((bs.strftime("%H:%M"), be.strftime("%H:%M")))
+    except Exception:
+        pass
+
+    return occupied
+
+
+async def find_next_free_slot(
+    db: AsyncSession,
+    user_id: Optional[int],
+    target_date: Optional[str],
+    exclude_task_id: Optional[int] = None,
+) -> Tuple[str, str]:
+    """
+    Find the first non-overlapping 1-hour slot (09:00..00:00) on target_date
+    for user_id, skipping active scheduled tasks, meetings, issues, and Google events.
+    """
+    if not user_id or not target_date:
+        return ("10:00", "11:00")
+
+    day_str = str(target_date)[:10]
+    occupied = await _collect_occupied_slots(db, user_id, day_str, exclude_task_id=exclude_task_id)
+
     for slot_start, slot_end in STANDARD_ONE_HOUR_SLOTS:
         if not any(is_overlapping(slot_start, slot_end, occ_s, occ_e) for occ_s, occ_e in occupied):
             return (slot_start, slot_end)
 
     return ("18:00", "19:00")
+
+
+async def find_next_free_date_and_slot(
+    db: AsyncSession,
+    user_id: Optional[int],
+    target_date: Optional[str],
+    exclude_task_id: Optional[int] = None,
+) -> Tuple[str, str, str]:
+    """
+    Clamps target_date to >= today, then finds the first non-overlapping 1-hour slot,
+    advancing to subsequent working days (skipping Sundays) if target_date is completely full.
+    """
+    from datetime import timedelta
+    from app.services.cos_access import cos_today
+
+    today_d = cos_today()
+    today_str = today_d.isoformat()
+    raw = str(target_date)[:10] if target_date else ""
+    try:
+        base_d = datetime.strptime(raw, "%Y-%m-%d").date() if raw else today_d
+    except ValueError:
+        base_d = today_d
+    if base_d < today_d:
+        base_d = today_d
+    if base_d.weekday() == 6:
+        base_d = base_d + timedelta(days=1)
+
+    if not user_id:
+        return (base_d.isoformat(), "09:00", "10:00")
+
+    check_d = base_d
+    for _ in range(7):
+        if check_d.weekday() == 6:
+            check_d = check_d + timedelta(days=1)
+            continue
+        day_str = check_d.isoformat()
+        occupied = await _collect_occupied_slots(db, user_id, day_str, exclude_task_id=exclude_task_id)
+        for slot_start, slot_end in STANDARD_ONE_HOUR_SLOTS:
+            if not any(is_overlapping(slot_start, slot_end, occ_s, occ_e) for occ_s, occ_e in occupied):
+                return (day_str, slot_start, slot_end)
+        check_d = check_d + timedelta(days=1)
+
+    return (base_d.isoformat() if base_d.isoformat() >= today_str else today_str, "18:00", "19:00")

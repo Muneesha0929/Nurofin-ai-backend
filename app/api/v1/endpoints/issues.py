@@ -598,6 +598,7 @@ async def accept_issue(
     if issue.assignment_status == IssueAssignmentStatusEnum.accepted:
         return error_response(message="Issue is already accepted")
         
+    old_status = issue.status
     issue.assignment_status = IssueAssignmentStatusEnum.accepted
     issue.status = IssueStatusEnum.in_progress
     

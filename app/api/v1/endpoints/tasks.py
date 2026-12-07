@@ -11,7 +11,7 @@ from app.models.user import User
 from app.models.notification import Notification, NotificationTypeEnum
 from app.schemas.task import TaskCreate, TaskUpdate, Task as TaskSchema
 from app.core.responses import APIResponse, success_response, error_response
-from app.core.scheduling import find_next_free_slot
+from app.core.scheduling import find_next_free_date_and_slot, find_next_free_slot
 from app.core.live_events import publish_live_event
 from app.services.cos_access import cos_today, is_ceo, pushed_dates_for_tasks, record_task_push, valid_date
 from app.services.knowledge_indexer import KnowledgeIndexer
@@ -63,9 +63,11 @@ async def read_tasks(
             if not date_to_check and t.deadline:
                 date_to_check = t.deadline.split('T')[0] if isinstance(t.deadline, str) else t.deadline.strftime('%Y-%m-%d')
             if date_to_check and str(date_to_check)[:10] < today_str:
-                # Preserve yesterday's time slot (do not force 09:00-10:00 on rollover)
+                # Roll over uncompleted past tasks to today as Flexible/Unscheduled (no fixed time slot)
                 prev_date = str(date_to_check)[:10]
                 t.scheduled_date = rollover_str
+                t.scheduled_start_time = None
+                t.scheduled_end_time = None
                 t.pushed_to_next_day = True
                 record_task_push(db, t.id, prev_date, rollover_str, current_user.id)
                 pushed_any = True
@@ -276,12 +278,15 @@ async def create_task(
             task_data["ceo_priority"] = cp
             task_data["ceo_priority_set_at"] = _dt_cp.utcnow()
             task_data["ceo_priority_set_by_id"] = current_user.id
+        if task_data.get("scheduled_date") == "":
+            task_data["scheduled_date"] = None
+        if task_data.get("scheduled_start_time") == "":
+            task_data["scheduled_start_time"] = None
+        if task_data.get("scheduled_end_time") == "":
+            task_data["scheduled_end_time"] = None
         if not task_data.get("scheduled_start_time"):
-            slot_date = task_data.get("scheduled_date") or date_str or cos_today().isoformat()
-            st, et = await find_next_free_slot(db, task_data.get("assigned_to_id"), str(slot_date)[:10])
-            task_data["scheduled_start_time"] = st
-            if not task_data.get("scheduled_end_time"):
-                task_data["scheduled_end_time"] = et
+            task_data["scheduled_start_time"] = None
+            task_data["scheduled_end_time"] = None
         db_task = Task(**task_data, assigned_by_id=current_user.id, quarter_id=quarter_id)
         db.add(db_task)
         await db.flush()
@@ -396,8 +401,9 @@ async def update_task(
                     user_id=target_uid,
                     link=f"/workcenter?task={task.id}",
                 ))
-    if "deadline" in update_data and update_data["deadline"] == "":
-        update_data["deadline"] = None
+    for _blank_field in ("deadline", "scheduled_date", "scheduled_start_time", "scheduled_end_time"):
+        if _blank_field in update_data and update_data[_blank_field] == "":
+            update_data[_blank_field] = None
     
     # Normalize actual_completion_date to YYYY-MM-DD string (column is VARCHAR)
     if "actual_completion_date" in update_data:
