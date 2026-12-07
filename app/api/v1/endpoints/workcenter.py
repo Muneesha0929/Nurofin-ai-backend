@@ -32,7 +32,7 @@ from app.services.cos_access import (
     valid_date,
 )
 from app.services.cos_timeline import add_entry, clean_date, clean_reason, deadline_stats
-from app.core.scheduling import find_next_free_slot
+from app.core.scheduling import find_next_free_date_and_slot, find_next_free_slot
 from app.core.live_events import publish_live_event
 
 router = APIRouter()
@@ -763,9 +763,11 @@ async def create_task(
     if not actual_quarter_id and parent and parent.quarter_id:
         actual_quarter_id = parent.quarter_id
 
-    actual_scheduled_date = (None if scheduled_date == "" else scheduled_date) or actual_deadline
+    actual_scheduled_date = scheduled_date if (scheduled_date and scheduled_date != "") else None
     if scheduled_start_time and scheduled_start_time != "":
         actual_scheduled_start = scheduled_start_time[:5]
+        if not actual_scheduled_date:
+            actual_scheduled_date = actual_deadline or cos_today().isoformat()
         if scheduled_end_time and scheduled_end_time != "":
             actual_scheduled_end = scheduled_end_time[:5]
         else:
@@ -773,10 +775,9 @@ async def create_task(
             norm_s = _normalize_hhmm(actual_scheduled_start)
             actual_scheduled_end = _add_one_hour(norm_s) if norm_s else "10:00"
     else:
-        slot_date = actual_scheduled_date or cos_today().isoformat()
-        actual_scheduled_start, actual_scheduled_end = await find_next_free_slot(
-            db, actual_assigned_to_id, slot_date
-        )
+        # Leave untimed tasks unscheduled until the user explicitly assigns a time slot
+        actual_scheduled_start = None
+        actual_scheduled_end = None
 
     task = Task(title=title, description=actual_description, priority=priority,
                 ceo_priority=clean_cp,
@@ -1407,7 +1408,7 @@ async def update_task(
 
     r = await db.execute(select(Task).options(selectinload(Task.subtasks)).filter(Task.id == task_id))
     task = r.scalars().first()
-    return success_response(data=await _serialize_task(db, task))
+    return success_response(data=await _serialize_task(db, task, cache={"users": {}, "projects": {}, "visited": set(), "max_subtask_depth": 1}))
 
 
 @router.delete("/{task_id}")

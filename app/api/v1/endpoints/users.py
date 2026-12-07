@@ -557,10 +557,14 @@ async def check_availability(
         target_user_res = await db.execute(select(User).filter(User.id == user_id))
         target_user = target_user_res.scalars().first()
         if target_user and target_user.google_access_token:
+            import asyncio
             from app.services.google_calendar import fetch_calendar_events
             time_min = datetime.fromisoformat(date + "T00:00:00+00:00")
             time_max = datetime.fromisoformat(date + "T23:59:59+00:00")
-            g_events = fetch_calendar_events(target_user, time_min, time_max)
+            g_events = await asyncio.wait_for(
+                asyncio.to_thread(fetch_calendar_events, target_user, time_min, time_max),
+                timeout=3.0,
+            )
             tz_kolkata = pytz.timezone('Asia/Kolkata')
             
             for item in g_events:

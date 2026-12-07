@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import httplib2
+import google_auth_httplib2
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import Flow
@@ -81,7 +83,10 @@ def refresh_credentials(user) -> Credentials:
         expiry=token_expiry
     )
     if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        sess = requests.Session()
+        orig_request = sess.request
+        sess.request = lambda *args, **kwargs: orig_request(*args, timeout=kwargs.pop("timeout", 3.0), **kwargs)
+        creds.refresh(Request(sess))
         user.google_access_token = creds.token
         if creds.expiry:
             user.google_token_expires_at = creds.expiry.isoformat()
@@ -91,7 +96,8 @@ def refresh_credentials(user) -> Credentials:
 def fetch_calendar_events(user, time_min: datetime, time_max: datetime):
     creds = refresh_credentials(user)
 
-    service = build('calendar', 'v3', credentials=creds)
+    authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=3))
+    service = build('calendar', 'v3', http=authed_http, cache_discovery=False)
 
     events_result = service.events().list(
         calendarId='primary',
