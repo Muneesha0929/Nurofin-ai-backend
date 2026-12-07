@@ -413,6 +413,9 @@ async def update_task(
     if update_data.get("pushed_to_next_day"):
         new_push_to = valid_date(task.scheduled_date) or valid_date(task.deadline)
         record_task_push(db, task.id, prev_push_from, new_push_to, current_user.id)
+    elif (update_data.get("scheduled_date") or update_data.get("scheduled_start_time")) and getattr(task, "pushed_to_next_day", False):
+        # Planned by hand → no longer an auto-pushed leftover; show it on the calendar again.
+        task.pushed_to_next_day = False
         
     if update_data.get("status") in [TaskStatusEnum.completed, "completed", "done"]:
         if not valid_date(task.actual_completion_date):

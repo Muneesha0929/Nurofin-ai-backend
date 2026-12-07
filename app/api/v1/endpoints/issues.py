@@ -339,6 +339,9 @@ async def update_issue(
 
     for field, value in update_data.items():
         setattr(issue, field, value)
+    if not update_data.get("pushed_to_next_day") and (update_data.get("scheduled_date") or update_data.get("scheduled_start_time")):
+        # Planned by hand → no longer an auto-pushed leftover.
+        issue.pushed_to_next_day = False
     await db.flush()
 
     # Notify assignee when reassigned

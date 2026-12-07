@@ -1176,6 +1176,13 @@ async def update_task(
         task.scheduled_start_time = scheduled_start_time if scheduled_start_time != "" else None
     if scheduled_end_time is not None:
         task.scheduled_end_time = scheduled_end_time if scheduled_end_time != "" else None
+    # Giving a task a day or a time slot is the person planning it: it is no longer
+    # an auto-pushed leftover, so it goes back on the Operations Calendar.
+    if (scheduled_date or scheduled_start_time) and getattr(task, "pushed_to_next_day", False):
+        task.pushed_to_next_day = False
+        await _add_history(db, task_id, "planned", f"Planned for {(task.scheduled_date or '')[:10]}"
+                           + (f" {task.scheduled_start_time}" if task.scheduled_start_time else ""),
+                           new_val=(task.scheduled_date or None), user_id=current_user.id)
     if verification_status is not None:
         v_stat = verification_status.strip().lower()
         if v_stat in ("verified", "rejected") and not await _can_verify_task(db, current_user, task):
