@@ -542,6 +542,8 @@ async def tasks_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, Lis
 
     today = date.today().isoformat()
 
+    child_seqs = await cos_codes.stored_child_seqs(db, [i for i, t in all_tasks_by_id.items() if t.parent_id])
+
     def serialize_task_node(t: Task, visited: set) -> Optional[Dict[str, Any]]:
         if t.id in visited:
             return None
@@ -565,6 +567,7 @@ async def tasks_for(db: AsyncSession, objective_ids: List[int]) -> Dict[int, Lis
         return {
             "id": t.id,
             "parent_id": t.parent_id,
+            "child_seq": child_seqs.get(t.id),
             "title": t.title,
             "description": t.description,
             "status": st,
@@ -1601,9 +1604,14 @@ async def _find_in_quarter(db: AsyncSession, dept: TargetDepartment, fy: int, q:
         i += 1
         while i < len(path):
             kids = (await db.execute(select(Task).filter(Task.parent_id == tasks[-1].id, Task.is_deleted == False).order_by(Task.id))).scalars().all()
-            if path[i] > len(kids):
+            stored = await cos_codes.stored_child_seqs(db, [k.id for k in kids])
+            if stored:  # 2.0 schema: subtasks keep their number
+                hit = next((k for k in kids if stored.get(k.id) == path[i]), None)
+            else:
+                hit = kids[path[i] - 1] if path[i] <= len(kids) else None
+            if hit is None:
                 return None
-            tasks.append(kids[path[i] - 1])
+            tasks.append(hit)
             i += 1
     return {"objectives": objectives, "tasks": tasks}
 

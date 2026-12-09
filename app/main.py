@@ -11,13 +11,20 @@ from app.core.config import settings
 from app.api.v1.api import api_router
 from app.db.init_db import init_db
 from app.core.scheduler import process_issue_timeouts
+from app.api import v2 as api_v2
+from app.db.session import SessionLocal, engine
+from app.engine import runtime as engine_runtime
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    # Chief of Staff 2.0: numbered schema steps, then the live bus (Postgres LISTEN/NOTIFY)
+    await engine_runtime.apply_schema(engine)
+    engine_runtime.start_bus(settings.SQLALCHEMY_DATABASE_URI, SessionLocal)
     task = asyncio.create_task(process_issue_timeouts())
     yield
     task.cancel()
+    await engine_runtime.stop_bus()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -40,6 +47,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
+api_v2.install(app)
 
 @app.get("/")
 def read_root():

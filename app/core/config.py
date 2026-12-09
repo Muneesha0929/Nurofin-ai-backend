@@ -41,7 +41,15 @@ class Settings(BaseSettings):
     RUNWAY_TODAY: str = ""
     # Local testing only: pretend today is this date for priority pop-ups and shifted deadlines. Never set in production.
     COS_TODAY: str = ""
-    
+
+    # Chief of Staff 2.0
+    # Everyone sees everyone's tasks (small team). Private tasks stay private. Editing rules don't change.
+    COS_OPEN_TEAM: bool = True
+    # Sign-ins from /api/v2/auth/login last this many days and can be ended (sign out, password change).
+    COS_SESSION_DAYS: int = 30
+    # Accept the old app's tokens (no session id, can't be revoked) on /api/v2 while both apps run.
+    COS_ACCEPT_V1_TOKENS: bool = True
+
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:
         import os

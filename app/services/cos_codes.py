@@ -92,11 +92,23 @@ def assign_task_codes(task_list: List[Dict[str, Any]], prefix: str, dept_code: O
     subtasks are numbered 1, 2, 3 in the order they are listed (creation order)."""
     out = []
     for idx, t in enumerate(task_list, start=1):
-        n = t.get("seq") if (linked and t.get("seq")) else idx
+        # subtasks: their stored number once the 2.0 schema is in (removing one no longer renumbers the rest)
+        n = t.get("seq") if (linked and t.get("seq")) else (t.get("child_seq") or idx)
         code = f"{prefix}.{n}"
         out.append({**t, "code": code, "full_code": full(dept_code, code),
                     "subtasks": assign_task_codes(t.get("subtasks") or [], code, dept_code, linked=False)})
     return out
+
+
+async def stored_child_seqs(db: AsyncSession, task_ids) -> Dict[int, int]:
+    """Subtask numbers stored by the Chief of Staff 2.0 engine (task.child_seq). Empty until its schema is in."""
+    from sqlalchemy import text
+    from app.engine import runtime
+    ids = [int(i) for i in task_ids or []]
+    if not ids or not runtime.state.get("ready"):
+        return {}
+    rows = await db.execute(text("SELECT id, child_seq FROM task WHERE id = ANY(:i) AND child_seq IS NOT NULL"), {"i": ids})
+    return {r[0]: r[1] for r in rows.all()}
 
 
 # ----------------------------------------------------------------- handing out numbers
@@ -175,9 +187,13 @@ async def task_code_info(db: AsyncSession, task_id: int) -> Optional[Dict[str, A
     if not dept:
         return None
     path = f"{await objective_path(db, o)}.{seq}"
-    # walk down from the linked ancestor to the task: its position among its siblings at every step
+    # walk down from the linked ancestor to the task: its stored number, else its position among its siblings
+    stored = await stored_child_seqs(db, chain[:anchor_idx])
     for i in range(anchor_idx - 1, -1, -1):
         parent_id, child_id = chain[i + 1], chain[i]
+        if child_id in stored:
+            path += f".{stored[child_id]}"
+            continue
         sibs = [r for (r,) in (await db.execute(
             select(Task.id).where(Task.parent_id == parent_id, Task.is_deleted == False).order_by(Task.id)
         )).all()]

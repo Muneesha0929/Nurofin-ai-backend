@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Enum, ForeignKey, Float, Text, Boolean, DateTime, event, inspect as sa_inspect
+from sqlalchemy import Column, Integer, String, Enum, ForeignKey, Float, Text, Boolean, DateTime, Date, SmallInteger, event, inspect as sa_inspect, text
 from sqlalchemy.orm import relationship
 import enum
 from app.db.base_class import Base
@@ -61,6 +61,28 @@ class Task(Base):
     mom_id = Column(Integer, ForeignKey("meeting_extracted_tasks.id"), nullable=True)
     parent_id = Column(Integer, ForeignKey("task.id"), nullable=True)
     quarter_id = Column(Integer, ForeignKey("quarter.id"), nullable=True)
+
+    # ---- Chief of Staff 2.0 (app/engine). The engine writes these; triggers keep the v1 columns above in step.
+    org_id = Column(Integer, nullable=False, server_default=text("1"))
+    code = Column(String(24), nullable=True)
+    owner_id = Column(Integer, ForeignKey("user.id"), nullable=True)
+    dept_id = Column(Integer, ForeignKey("cos_department.id"), nullable=True)
+    state = Column(String(16), nullable=False, server_default=text("'not_started'"))
+    plan_date = Column(Date, nullable=True)
+    begin_date = Column(Date, nullable=True)
+    due_date = Column(Date, nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    estimate_minutes = Column(Integer, nullable=True)
+    priority_level = Column(SmallInteger, nullable=True)
+    came_up = Column(Boolean, nullable=False, server_default=text("false"))
+    blocked = Column(Boolean, nullable=False, server_default=text("false"))
+    blocked_reason = Column(Text, nullable=True)
+    blocked_at = Column(DateTime(timezone=True), nullable=True)
+    moved_from = Column(Date, nullable=True)
+    moved_reason = Column(Text, nullable=True)
+    move_count = Column(Integer, nullable=False, server_default=text("0"))
+    sort_key = Column(Float, nullable=True)
+    version = Column(Integer, nullable=False, server_default=text("1"))
 
     assigned_to = relationship("User", foreign_keys=[assigned_to_id], back_populates="assigned_tasks")
     assigned_by = relationship("User", foreign_keys=[assigned_by_id], back_populates="created_tasks")
