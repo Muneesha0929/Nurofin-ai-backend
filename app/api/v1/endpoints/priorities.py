@@ -126,6 +126,29 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                         walk_ceo(n.get("children") or [], parent_node=n)
                 walk_ceo(tree)
             else:
+                def _task_tree_has_user(t_list, uid):
+                    for tk in t_list or []:
+                        if (tk.get("assignee") or {}).get("id") == uid:
+                            return True
+                        if _task_tree_has_user(tk.get("subtasks"), uid):
+                            return True
+                    return False
+
+                def _node_concerns_user(node, uid):
+                    if (node.get("owner") or {}).get("id") == uid:
+                        return True
+                    if _task_tree_has_user(node.get("tasks"), uid):
+                        return True
+                    return any(_node_concerns_user(ch, uid) for ch in (node.get("children") or []))
+
+                def _highest_tree_prio(node, inherited=None):
+                    best = node.get("priority") if node.get("priority") in PRIORITY_RANK else inherited
+                    for ch in (node.get("children") or []):
+                        sub_p = _highest_tree_prio(ch, best)
+                        if sub_p and (not best or PRIORITY_RANK[sub_p] < PRIORITY_RANK[best]):
+                            best = sub_p
+                    return best
+
                 def walk_user(ns, inherited_prio=None, parent_node=None):
                     for n in ns:
                         own_prio = n.get("priority") if n.get("priority") in PRIORITY_RANK else None
@@ -133,9 +156,13 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                         kids = n.get("children") or []
                         owner_id = (n.get("owner") or {}).get("id")
 
+                        if parent_node is None and not eff_prio:
+                            eff_prio = _highest_tree_prio(n)
+
+                        concerns_me = _node_concerns_user(n, current_user.id)
                         if kids:
                             walk_user(kids, inherited_prio=eff_prio, parent_node=n)
-                            if eff_prio and n.get("status") != "done" and owner_id == current_user.id and n["id"] not in selected_ids:
+                            if eff_prio and (owner_id == current_user.id or (parent_node is None and concerns_me)) and n["id"] not in selected_ids:
                                 selected_ids.add(n["id"])
                                 selected_entries.append({
                                     "node": n,
@@ -144,7 +171,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                                     "parent_node": parent_node,
                                 })
                         else:
-                            if eff_prio and owner_id == current_user.id and n["id"] not in selected_ids:
+                            if eff_prio and (owner_id == current_user.id or concerns_me) and n["id"] not in selected_ids:
                                 selected_ids.add(n["id"])
                                 selected_entries.append({
                                     "node": n,
@@ -201,7 +228,7 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 s = seen.get(oid)
                 owner_id = (n.get("owner") or {}).get("id")
                 is_mine = (owner_id == current_user.id)
-                if ceo or (is_delegate and not is_mine):
+                if ceo or n.get("status") == "done" or (is_delegate and not is_mine):
                     popup = False
                 elif s is None or s.priority != eff_prio:
                     popup = True
@@ -237,7 +264,8 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 })
 
     if prioritised_tasks and not see_all:
-        # Exclude tasks whose linked objective/sub-objective has already been finished ("done")
+        # Exclude open tasks whose linked objective/sub-objective is already "done",
+        # but keep completed tasks so teammates still see finished priorities inline.
         done_linked_task_ids = set((await db.execute(
             select(ObjectiveTask.task_id)
             .join(DepartmentObjective, DepartmentObjective.id == ObjectiveTask.objective_id)
@@ -248,7 +276,11 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
                 or_(DepartmentObjective.status == "done", DepartmentObjective.progress >= 100.0),
             )
         )).scalars().all())
-        prioritised_tasks = [t for t in prioritised_tasks if t.id not in done_linked_task_ids]
+        prioritised_tasks = [
+            t for t in prioritised_tasks
+            if t.id not in done_linked_task_ids
+            or (t.status.value if hasattr(t.status, "value") else (t.status or "")) in ("completed", "done")
+        ]
 
     if prioritised_tasks:
         pt_ids = [t.id for t in prioritised_tasks]
@@ -284,13 +316,14 @@ async def my_priorities(db: AsyncSession = Depends(deps.get_db), current_user: U
             code_info = await cos_codes.task_code_info(db, t.id)
             s = t_seen.get(t.id)
             is_mine_t = (t.assigned_to_id == current_user.id)
-            if ceo or (is_delegate and not is_mine_t):
+            st = t.status.value if hasattr(t.status, "value") else (t.status or "todo")
+            is_done_t = st in ("completed", "done")
+            if ceo or is_done_t or (is_delegate and not is_mine_t):
                 popup = False
             elif s is None or s.priority != t.ceo_priority:
                 popup = True
             else:
                 popup = t.ceo_priority == "P1" and (s.seen_on or "") < today.isoformat()
-            st = t.status.value if hasattr(t.status, "value") else (t.status or "todo")
             dept_obj = (code_info or {}).get("department")
             dept_info = (
                 {"id": dept_obj.id, "name": dept_obj.name, "short_code": cos_codes.dept_short_code(dept_obj)}
