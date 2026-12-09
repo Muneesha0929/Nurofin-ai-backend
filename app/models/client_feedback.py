@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import relationship
 
@@ -26,6 +27,9 @@ class ClientFeedbackLink(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
 
 
 class ClientFeedbackSubmission(Base):
@@ -82,3 +86,6 @@ class ClientFeedbackSubmission(Base):
     submitted_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     link = relationship("ClientFeedbackLink", back_populates="submission")
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
